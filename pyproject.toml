@@ -1,0 +1,26 @@
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]
+ignore = [
+    "E501", # Long UI/HTML message lines are intentional in Telegram handlers
+    "E402", # main.py calls load_dotenv() before importing config-dependent modules
+    "E701", # Existing single-line guard clauses (if cond: return)
+]
+
+[tool.mypy]
+python_version = "3.11"
+explicit_package_bases = true
+ignore_missing_imports = true
+check_untyped_defs = false
+warn_unused_ignores = true
+warn_redundant_casts = true
+no_implicit_optional = false
+follow_imports = "silent"
+exclude = ["^scripts/", "^tests/"]

@@ -3,7 +3,8 @@
 import html
 import random
 import logging
-import re
+import time
+from collections import OrderedDict
 from datetime import datetime, timezone, timedelta
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes, ConversationHandler
@@ -14,7 +15,13 @@ from utils.constants import CLASS_GROUP_IDS, VIP_USERS, RANDOM_EMOJIS
 from utils.auth import is_super_admin
 
 logger = logging.getLogger(__name__)
-GROUP_NAME_CACHE = {}
+GROUP_NAME_CACHE: OrderedDict[int, tuple[str, float]] = OrderedDict()
+_GROUP_NAME_CACHE_MAX = 512
+_GROUP_NAME_CACHE_TTL_SECONDS = 1800  # 30 minutes
+
+_USERNAME_SYNC_CACHE: OrderedDict[tuple[int, int], tuple[str | None, float]] = OrderedDict()
+_USERNAME_SYNC_CACHE_MAX = 4096
+_USERNAME_SYNC_CACHE_TTL_SECONDS = 3600  # 1 hour
 
 
 # ================= 🛡️ CANCEL CONVERSATION =================
@@ -44,52 +51,6 @@ def schedule_delete(context: ContextTypes.DEFAULT_TYPE, chat_id: int, msg_ids: i
     """Universal message deletion scheduler supporting single ID or list of IDs."""
     if context.job_queue:
         context.job_queue.run_once(auto_delete_job, delay, chat_id=chat_id, data=msg_ids)
-
-
-# ================= 🕵️‍♂️ CENTRALIZED EC RESOLVER =================
-async def resolve_ec(identifier: str | int) -> tuple[int | None, str]:
-    """Resolve an EC from ec_roles, a numeric Telegram ID, or legacy EC records."""
-    raw_str = str(identifier).strip()
-    clean_key = raw_str.lower().lstrip("@")
-    db = get_db()
-
-    if db is not None:
-        if clean_key.isdigit():
-            role = await db.ec_roles.find_one({"user_id": int(clean_key), "active": {"$ne": False}})
-        else:
-            role = await db.ec_roles.find_one({
-                "nickname": {"$regex": f"^{re.escape(clean_key)}$", "$options": "i"},
-                "active": {"$ne": False},
-            })
-        if role and role.get("user_id") is not None:
-            return int(role["user_id"]), str(role.get("nickname") or raw_str)
-
-    # Numeric identifiers remain accepted by commands that explicitly ask for an ID.
-    if clean_key.isdigit():
-        return int(clean_key), raw_str
-
-    # Compatibility lookup in existing finance/student records. No hard-coded EC map.
-    if db is not None:
-        regex_q = {"$regex": f"^{re.escape(clean_key)}$", "$options": "i"}
-        target_ec = await db.approvers.find_one({"$or": [{"username": regex_q}, {"name": regex_q}]})
-        if target_ec:
-            uid = target_ec.get("user_id")
-            if uid is not None:
-                return int(uid), target_ec.get("name") or clean_key
-
-        ledger_ec = await db.ec_ledgers.find_one({"username": regex_q})
-        if ledger_ec:
-            uid = ledger_ec.get("ec_id") or ledger_ec.get("user_id")
-            if uid:
-                return int(uid), ledger_ec.get("username", clean_key)
-
-        student_ec = await db.student_info.find_one({"$or": [{"tg_username": regex_q}, {"name": regex_q}]})
-        if student_ec:
-            uid = student_ec.get("tg_id") or student_ec.get("user_id")
-            if uid:
-                return int(uid), student_ec.get("name") or clean_key
-
-    return None, raw_str
 
 
 # ================= 👤 USER INFO HELPERS =================
@@ -193,8 +154,32 @@ async def sync_user_username(user_entity) -> bool:
 async def sync_user_username_on_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Global Update handler: refresh the username whenever a user interacts."""
     user = getattr(update, "effective_user", None)
-    if user is not None:
-        await sync_user_username(user)
+    if user is None:
+        return
+    user_id = getattr(user, "id", None)
+    if user_id is None:
+        return
+    try:
+        uid = int(user_id)
+    except (TypeError, ValueError):
+        return
+    db = get_db()
+    if db is None:
+        return
+    username = getattr(user, "username", None)
+    now_mono = time.monotonic()
+    cache_key = (id(db), uid)
+    cached = _USERNAME_SYNC_CACHE.get(cache_key)
+    if cached is not None:
+        cached_username, cached_at = cached
+        if cached_username == username and (now_mono - cached_at) < _USERNAME_SYNC_CACHE_TTL_SECONDS:
+            _USERNAME_SYNC_CACHE.move_to_end(cache_key)
+            return
+    if await sync_user_username(user):
+        _USERNAME_SYNC_CACHE[cache_key] = (username, now_mono)
+        _USERNAME_SYNC_CACHE.move_to_end(cache_key)
+        while len(_USERNAME_SYNC_CACHE) > _USERNAME_SYNC_CACHE_MAX:
+            _USERNAME_SYNC_CACHE.popitem(last=False)
 
 
 # ================== 👤 USER IDENTITY HELPERS =================
@@ -241,11 +226,10 @@ async def build_target_keyboard(user_id: int, context: ContextTypes.DEFAULT_TYPE
     allowed_groups = await get_allowed_groups(user_id, context)
     keyboard = []
     for gid in allowed_groups:
-        try:
-            chat = await context.bot.get_chat(gid)
-            title = chat.title[:25] + "..." if len(chat.title) > 25 else chat.title
-        except Exception:
-            title = f"Group ID: {gid}"
+        raw_title = await get_group_name(context.bot, gid)
+        if raw_title == str(gid):
+            raw_title = f"Group ID: {gid}"
+        title = raw_title[:25] + "..." if len(raw_title) > 25 else raw_title
         keyboard.append([InlineKeyboardButton(f"📤 SEND TO: {title}", callback_data=f"{prefix_send}_{gid}")])
 
     if len(allowed_groups) > 1:
@@ -257,13 +241,22 @@ async def build_target_keyboard(user_id: int, context: ContextTypes.DEFAULT_TYPE
 
 # ================= GROUP NAME HELPERS =================
 async def get_group_name(bot, group_id: int) -> str:
-    if group_id in GROUP_NAME_CACHE:
-        return GROUP_NAME_CACHE[group_id]
+    now_mono = time.monotonic()
+    cached = GROUP_NAME_CACHE.get(group_id)
+    if cached is not None:
+        cached_name, cached_at = cached
+        if (now_mono - cached_at) < _GROUP_NAME_CACHE_TTL_SECONDS:
+            GROUP_NAME_CACHE.move_to_end(group_id)
+            return cached_name
+        GROUP_NAME_CACHE.pop(group_id, None)
 
     try:
         chat = await bot.get_chat(group_id)
         group_name = chat.title or str(group_id)
-        GROUP_NAME_CACHE[group_id] = group_name
+        GROUP_NAME_CACHE[group_id] = (group_name, now_mono)
+        GROUP_NAME_CACHE.move_to_end(group_id)
+        while len(GROUP_NAME_CACHE) > _GROUP_NAME_CACHE_MAX:
+            GROUP_NAME_CACHE.popitem(last=False)
         return group_name
     except Exception:
         return str(group_id)

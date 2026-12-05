@@ -19,9 +19,9 @@ from services.roll_number_service import (
     get_current_semester,
     get_mm_now_str,
     normalize_roll_input,
+    normalize_semester_input,
     parse_roll_number,
 )
-from utils.auth import is_super_admin
 
 logger = logging.getLogger(__name__)
 
@@ -50,14 +50,87 @@ def _current_roll_number(student: dict, fallback: int) -> int:
         return fallback
 
 
+def _document_semester(student: dict) -> int | None:
+    """Resolve the semester of a student's current roll record."""
+    raw_semester = student.get("current_semester")
+    if raw_semester is not None:
+        try:
+            return int(raw_semester)
+        except (TypeError, ValueError):
+            pass
+    for field in ("roll_no", "roll_number_str", "legacy_roll_no"):
+        raw_roll = student.get(field)
+        if raw_roll is None:
+            continue
+        try:
+            parsed = parse_roll_number(str(raw_roll))
+        except (RollNumberError, TypeError, ValueError):
+            continue
+        if parsed.get("semester") is not None:
+            return int(parsed["semester"])
+    return None
+
+
+def _matches_semester(student: dict, semester: int) -> bool:
+    """Unknown legacy numeric records are considered current; known old semesters are not."""
+    record_semester = _document_semester(student)
+    return record_semester is None or record_semester == int(semester)
+
+
+def _history_has_roll(student: dict, semester: int, roll_number: int) -> bool:
+    """Return whether a previous-semester roll is archived in roll_history.
+
+    /setsemester ... Advance Existing Roll Prefixes updates current_semester on
+    the live student document and moves the old semester/roll into roll_history.
+    Force-roll lookup must therefore search this history when an explicit source
+    semester is supplied.
+    """
+    history = student.get("roll_history") or []
+    if not isinstance(history, list):
+        return False
+    for entry in history:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            history_semester = int(entry.get("semester"))
+        except (TypeError, ValueError):
+            continue
+        if history_semester != int(semester):
+            continue
+        value = entry.get("roll_number")
+        try:
+            if value is not None and int(value) == int(roll_number):
+                return True
+        except (TypeError, ValueError):
+            pass
+        for field in ("roll_no", "roll_number_str", "legacy_roll_no"):
+            raw = entry.get(field)
+            if raw is None:
+                continue
+            try:
+                if parse_roll_number(str(raw))["roll_number"] == int(roll_number):
+                    return True
+            except (RollNumberError, TypeError, ValueError):
+                continue
+    return False
+
+
+def _has_live_roll(student: dict, roll_number: int) -> bool:
+    """Check only the live roll fields, not archived history."""
+    return _current_roll_number(student, -1) == int(roll_number)
+
+
 async def force_roll_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Force a roll change for a student in a Major the caller is authorized to manage.
+    """Force a student's roll into the configured semester.
 
     Usage:
-      /forceroll <old_roll> <new_roll>             (the caller's active/assigned Major)
-      /forceroll <major> <old_roll> <new_roll>     (any Major the caller is authorized for)
+      /forceroll <old_roll> <new_roll>
+      /forceroll <major> <old_roll> <new_roll>
+      /forceroll <major> <old_roll> <new_roll> <source_semester>
+      /forceroll <major> <old_roll> <new_roll> <source_semester> <student_tg_id>
 
-    Student records retain their previous roll in `roll_history`; payment data is untouched.
+    The duplicate check is scoped to the target (active) semester. Historical
+    records from other semesters do not reserve the same numeric roll.
     """
     message = update.effective_message
     user = update.effective_user
@@ -72,10 +145,11 @@ async def force_roll_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     args = list(context.args or [])
-    is_sa = is_super_admin(user.id)
     target_major = None
     old_raw = None
     new_raw = None
+    source_semester = None
+    target_tg_id = None
 
     if len(args) == 2:
         target_major = await get_user_major(user.id)
@@ -87,7 +161,7 @@ async def force_roll_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 parse_mode=ParseMode.HTML,
             )
             return
-    elif len(args) == 3:
+    elif len(args) in (3, 4, 5):
         target_major = normalize_major(args[0])
         old_raw, new_raw = args[1], args[2]
         if target_major is None:
@@ -95,15 +169,37 @@ async def force_roll_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "⚠️ Major code မမှန်ပါ။ CEIT, EC, EP, CIVIL, MECH/ME, MC, ARCHI ထဲမှ ရွေးပါ။"
             )
             return
+        if len(args) >= 4:
+            try:
+                source_semester = normalize_semester_input(args[3])[0]
+            except RollNumberError as exc:
+                await message.reply_text(
+                    f"⚠️ Source Semester မှားနေပါသည်: {html.escape(str(exc))}",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+        if len(args) == 5:
+            try:
+                target_tg_id = int(args[4])
+                if target_tg_id <= 0:
+                    raise ValueError
+            except ValueError:
+                await message.reply_text("⚠️ Student Telegram ID ကို ဂဏန်းအဖြစ် မှန်ကန်စွာ ထည့်ပါ။")
+                return
     else:
         await message.reply_text(
             "🛠️ <b>EC Force Roll Change</b>\n\n"
             "မိမိတာဝန်ယူထားသော Major:\n"
             "<code>/forceroll &lt;old_roll&gt; &lt;new_roll&gt;</code>\n"
             "ဥပမာ: <code>/forceroll 43 28</code>\n\n"
-            "Major ကို တိတိကျကျရွေးရန်:\n"
+            "Major သတ်မှတ်ရန်:\n"
             "<code>/forceroll &lt;major&gt; &lt;old_roll&gt; &lt;new_roll&gt;</code>\n"
-            "ဥပမာ: <code>/forceroll mc 10 18</code>\n\n"
+            "ဥပမာ: <code>/forceroll ceit 38 42</code>\n\n"
+            "Roll တူပြီး Semester မတူသော record ကို ရွေးရန်:\n"
+            "<code>/forceroll &lt;major&gt; &lt;old_roll&gt; &lt;new_roll&gt; &lt;source_semester&gt;</code>\n"
+            "ဥပမာ: <code>/forceroll ceit 38 38 2</code>\n\n"
+            "တူညီသော Semester ထဲမှာလည်း record အများအပြားရှိပါက Telegram ID ထည့်ပါ:\n"
+            "<code>/forceroll ceit 38 38 2 123456789</code>\n\n"
             "⚠️ သက်ဆိုင်ရာ Major EC သို့မဟုတ် Super Admin သာ သုံးနိုင်ပါသည်။",
             parse_mode=ParseMode.HTML,
         )
@@ -122,6 +218,16 @@ async def force_roll_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
         old_number = parsed_old["roll_number"]
+        parsed_source_semester = parsed_old.get("semester")
+        if source_semester is None and parsed_source_semester is not None:
+            source_semester = int(parsed_source_semester)
+        elif (
+            source_semester is not None
+            and parsed_source_semester is not None
+            and int(source_semester) != int(parsed_source_semester)
+        ):
+            await message.reply_text("⚠️ Old Roll ထဲက Semester နဲ့ Source Semester မကိုက်ညီပါ။")
+            return
         new_number, new_roll_str = normalize_roll_input(new_raw)
         semester = await get_current_semester(target_major, strict=True)
         canonical_new = format_roll_number(target_major, semester, new_number)
@@ -139,42 +245,104 @@ async def force_roll_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     major_filter = build_major_filter(target_major)
     old_roll_regex = re.compile(rf"(?:^|-)0*{old_number}$", re.IGNORECASE)
-    old_query = {
-        "$and": [
+    live_roll_filter = {"$or": [
+        {"roll_number": old_number},
+        {"roll_number_str": old_roll_regex},
+        {"roll_no": old_roll_regex},
+        {"legacy_roll_no": old_roll_regex},
+    ]}
+    old_query = {"$and": [major_filter, live_roll_filter]}
+    if source_semester is not None:
+        # After "Advance Existing Roll Prefixes", current_semester is already
+        # the new semester and the previous roll lives in roll_history. Search
+        # both the live fields and the archived source-semester entry.
+        old_query = {"$and": [
             major_filter,
-            {"$or": [{"roll_number": old_number}, {"roll_no": old_roll_regex}]},
-        ]
-    }
+            {"$or": [
+                live_roll_filter,
+                {"roll_history": {"$elemMatch": {
+                    "semester": source_semester,
+                    "$or": [
+                        {"roll_number": old_number},
+                        {"roll_no": old_roll_regex},
+                        {"roll_number_str": old_roll_regex},
+                    ],
+                }}},
+            ]},
+        ]}
     candidates = await db.student_info.find(old_query).to_list(length=None)
-    matches = [candidate for candidate in candidates if _document_major(candidate) == target_major][:2]
+    matches = [candidate for candidate in candidates if _document_major(candidate) == target_major]
+
+    if source_semester is not None:
+        matches = [
+            candidate for candidate in matches
+            if (
+                (_document_semester(candidate) in (None, source_semester) and _has_live_roll(candidate, old_number))
+                or _history_has_roll(candidate, source_semester, old_number)
+            )
+        ]
+    else:
+        matches = [candidate for candidate in matches if _has_live_roll(candidate, old_number)]
+    if target_tg_id is not None:
+        matches = [
+            candidate for candidate in matches
+            if str(candidate.get("tg_id") or candidate.get("user_id") or "") == str(target_tg_id)
+        ]
+
     if not matches:
+        hint = (
+            f"\nOld Semester ကို သိထားပါက <code>/forceroll {target_major} {old_number:02d} "
+            f"{new_roll_str} &lt;source_semester&gt;</code> ကို သုံးပါ။"
+        ) if source_semester is None else ""
         await message.reply_text(
-            f"❌ [{target_major.upper()}] လက်ရှိ Roll <code>{html.escape(old_raw)}</code> နဲ့ Student မတွေ့ပါ။",
+            f"❌ [{target_major.upper()}] Roll <code>{html.escape(old_raw)}</code> နဲ့ သတ်မှတ်ထားတဲ့ Student မတွေ့ပါ။" + hint,
             parse_mode=ParseMode.HTML,
         )
         return
+
     if len(matches) > 1:
+        details = []
+        for candidate in matches[:8]:
+            candidate_semester = _document_semester(candidate)
+            candidate_roll = html.escape(str(candidate.get("roll_no") or candidate.get("roll_number_str") or old_number))
+            candidate_name = html.escape(str(candidate.get("name") or "Unknown"))
+            candidate_tg = html.escape(str(candidate.get("tg_id") or candidate.get("user_id") or "N/A"))
+            details.append(f"• {candidate_name} — Roll {candidate_roll} · Sem {candidate_semester or '?'} · ID <code>{candidate_tg}</code>")
         await message.reply_text(
-            f"⚠️ [{target_major.upper()}] Roll {old_number:02d} နဲ့ Student records အများအပြားတွေ့ပါတယ်။ "
-            "အရင်ဆုံး duplicate data ကို ပြင်ဆင်ပါ။"
+            f"⚠️ [{target_major.upper()}] Roll {old_number:02d} နဲ့ Student အများအပြားတွေ့ပါတယ်။\n"
+            + "\n".join(details)
+            + f"\n\nသက်ဆိုင်ရာ Student ရဲ့ Semester ကို ထည့်ပြီး ပြန်သုံးပါ: "
+              f"<code>/forceroll {target_major} {old_number:02d} {new_roll_str} &lt;source_semester&gt;</code>",
+            parse_mode=ParseMode.HTML,
         )
         return
 
     student = matches[0]
+
+    # Only a record already occupying the target semester can block the new
+    # roll. The same numeric roll in a previous semester is not a duplicate.
     new_roll_regex = re.compile(rf"(?:^|-)0*{new_number}$", re.IGNORECASE)
     duplicate_query = {
         "$and": [
             major_filter,
             {"_id": {"$ne": student["_id"]}},
-            {"$or": [{"roll_number": new_number}, {"roll_no": new_roll_regex}]},
+            {"$or": [
+                {"roll_number": new_number},
+                {"roll_number_str": new_roll_regex},
+                {"roll_no": new_roll_regex},
+                {"legacy_roll_no": new_roll_regex},
+            ]},
         ]
     }
     duplicate_candidates = await db.student_info.find(duplicate_query).to_list(length=None)
-    duplicate = next((candidate for candidate in duplicate_candidates if _document_major(candidate) == target_major), None)
+    duplicate = next((
+        candidate for candidate in duplicate_candidates
+        if _document_major(candidate) == target_major and _matches_semester(candidate, semester)
+    ), None)
     if duplicate:
         await message.reply_text(
-            f"❌ [{target_major.upper()}] Roll <code>{new_roll_str}</code> ကို "
-            f"{html.escape(str(duplicate.get('name') or 'အခြား Student'))} က သုံးထားပြီးသားပါ။",
+            f"❌ [{target_major.upper()}] Semester {semester} မှာ Roll <code>{new_roll_str}</code> ကို "
+            f"{html.escape(str(duplicate.get('name') or 'အခြား Student'))} က အသုံးပြုထားပြီးသားပါ။",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -183,8 +351,26 @@ async def force_roll_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     current_old_number = _current_roll_number(student, old_number)
     current_old_str = str(student.get("roll_number_str") or f"{current_old_number:02d}")
     old_roll_display = str(student.get("roll_no") or current_old_str)
-    if current_old_number == new_number and old_semester == semester:
-        await message.reply_text("ℹ️ Roll Number နဲ့ Semester က သတ်မှတ်ထားပြီးသား ဖြစ်ပါတယ်။")
+    if current_old_number == new_number and _document_semester(student) == semester:
+        historical_match = (
+            source_semester is not None
+            and source_semester != semester
+            and _history_has_roll(student, source_semester, old_number)
+        )
+        if historical_match:
+            detail = (
+                f"ဒီ Student ရဲ့ Sem {source_semester} Roll {old_number:02d} ကို "
+                f"/setsemester က Sem {semester} သို့ အရင်ကတည်းက Advance လုပ်ပြီး "
+                f"လက်ရှိ Roll {new_roll_str} အဖြစ် သိမ်းထားပြီးပါပြီ။"
+            )
+        else:
+            detail = "ဒီ Student ရဲ့ Roll Number နဲ့ Semester က လက်ရှိသတ်မှတ်ချက်နဲ့ တူနေပြီးသားပါ။"
+        await message.reply_text(
+            "ℹ️ ပြောင်းလဲရန် မလိုအပ်ပါ။\n"
+            f"{html.escape(detail)}\n\n"
+            "တကယ် Roll အသစ်ပြောင်းလိုပါက New Roll ကို လက်ရှိ Roll နဲ့ မတူအောင် ထည့်ပါ။",
+            parse_mode=ParseMode.HTML,
+        )
         return
 
     now = get_mm_now_str()
@@ -199,8 +385,11 @@ async def force_roll_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "change_source": "ec_force_roll_change",
     }
 
-    await db.student_info.update_one(
-        {"_id": student["_id"]},
+    guard: dict = {"_id": student["_id"]}
+    for field in ("current_semester", "roll_number", "roll_number_str", "roll_no"):
+        guard[field] = student[field] if field in student else {"$exists": False}
+    updated = await db.student_info.update_one(
+        guard,
         {
             "$set": {
                 "major": target_major,
@@ -215,6 +404,11 @@ async def force_roll_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "$push": {"roll_history": history_entry},
         },
     )
+    if updated.modified_count != 1:
+        await message.reply_text(
+            "⚠️ Student Record က ပြောင်းလဲသွားတဲ့အတွက် Roll Update မလုပ်နိုင်ပါ။ နောက်တစ်ကြိမ် ပြန်စစ်ပါ။"
+        )
+        return
 
     try:
         await db.student_roll_audit.insert_one({
@@ -234,8 +428,6 @@ async def force_roll_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "timestamp": now,
         })
     except Exception:
-        # The student record update is already complete; audit failures should be logged
-        # separately rather than falsely reporting that the roll update failed.
         logger.exception("Could not create roll-change audit record for student %s", student.get("_id"))
 
     student_name = html.escape(str(student.get("name") or "Unknown"))

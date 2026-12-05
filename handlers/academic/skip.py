@@ -1,6 +1,7 @@
 # handlers/academic/skip.py
 
 import calendar
+import html
 from datetime import datetime, timezone, timedelta
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes, ConversationHandler
@@ -258,6 +259,9 @@ async def skip_process_subject(update: Update, context: ContextTypes.DEFAULT_TYP
     context.user_data['skip_selected_subj'] = selected_subject
 
     db = get_db()
+    if db is None:
+        await query.edit_message_text("⚠️ Database ချိတ်ဆက်မှု အဆင်မပြေပါ။")
+        return ConversationHandler.END
     day_counts, current_month_str = get_month_day_counts()
     tt_majors = _get_timetable_query_majors(major)
     timetables = await db.timetable.find({"major": {"$in": tt_majors}}).to_list(length=None)
@@ -276,7 +280,7 @@ async def skip_process_subject(update: Update, context: ContextTypes.DEFAULT_TYP
 
     if total_periods_this_month == 0:
         await query.edit_message_text(
-            f"⚠️ <b>{selected_subject}</b> အတွက် ဒီလထဲမှာ စာသင်ချိန် မရှိပါဘူး။",
+            f"⚠️ <b>{html.escape(selected_subject)}</b> အတွက် ဒီလထဲမှာ စာသင်ချိန် မရှိပါဘူး။",
             parse_mode=ParseMode.HTML
         )
         return ConversationHandler.END
@@ -285,7 +289,7 @@ async def skip_process_subject(update: Update, context: ContextTypes.DEFAULT_TYP
     context.user_data['skip_menu_msg_id'] = query.message.message_id
 
     await query.edit_message_text(
-        f"✅ <b>[{major.upper()}] {current_month_str}</b> အတွက် <b>{selected_subject}</b> ၏ အတန်းချိန်မှာ "
+        f"✅ <b>[{html.escape(major.upper())}] {html.escape(current_month_str)}</b> အတွက် <b>{html.escape(selected_subject)}</b> ၏ အတန်းချိန်မှာ "
         f"<b>{total_periods_this_month} ချိန်</b> ရှိပါတယ်။\n\n"
         f"အဲ့ဒီထဲကနေ ဒီလထဲမှာ <b>ဘယ်နှချိန် ပျက်ထားပြီးပြီလဲ？</b>\n"
         f"<i>(ဂဏန်းသက်သက်သာ ရိုက်ထည့်ပါ - ဥပမာ: 2)</i>",
@@ -309,9 +313,14 @@ async def skip_receive_missed(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     try:
         missed = int(update.message.text.strip())
-        total = context.user_data.get('skip_total', 0)
+        total = int(context.user_data.get('skip_total', 0) or 0)
         subject = context.user_data.get('skip_selected_subj', "ဘာသာရပ်")
         major = context.user_data.get('skip_major', "").upper()
+
+        if total <= 0:
+            err = await update.message.reply_text("⚠️ Session သက်တမ်းကုန်သွားပါပြီ။ /skip ပြန်နှိပ်ပါ။")
+            schedule_delete(context, chat_id, err.message_id, 60)
+            return ConversationHandler.END
 
         if missed < 0 or missed > total:
             err = await update.message.reply_text("❌ ပျက်တဲ့အချိန်က စုစုပေါင်းထက် များနေလို့ မရပါဘူး။ /skip ပြန်နှိပ်ပါ။")
@@ -323,9 +332,9 @@ async def skip_receive_missed(update: Update, context: ContextTypes.DEFAULT_TYPE
         current_projected_percent = round(((total - missed) / total) * 100, 1)
 
         report = (
-            f"📊 <b>[{major}] ATTENDANCE REPORT</b>\n"
+            f"📊 <b>[{html.escape(major)}] ATTENDANCE REPORT</b>\n"
             f"━━━━━━━━━━━━━━━━━━\n"
-            f"📘 ဘာသာရပ်: <b>{subject}</b>\n"
+            f"📘 ဘာသာရပ်: <b>{html.escape(str(subject))}</b>\n"
             f"🔹 ဒီလ၏ စုစုပေါင်းအတန်းချိန်: <b>{total}</b> ချိန်\n"
             f"🔹 ပျက်ထားသည့် အချိန်: <b>{missed}</b> ချိန်\n\n"
             f"📈 လကုန်လျှင် ရနိုင်မည့် ရာခိုင်နှုန်း: <b>{current_projected_percent}%</b>\n\n"

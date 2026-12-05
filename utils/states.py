@@ -16,7 +16,3 @@ class State(IntEnum):
 
     # Approver Management
     APPROVER_ADD = 7
-
-    # Nickname States
-    NICK_MSG = 8
-    NICK_CONFIRM = 9

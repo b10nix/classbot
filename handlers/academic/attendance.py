@@ -2,6 +2,7 @@
 
 import random
 import logging
+import html
 from datetime import datetime, timedelta, timezone
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes, ConversationHandler
@@ -9,7 +10,6 @@ from telegram.constants import ParseMode
 
 from database.db import get_db, get_all_major_dbs
 from services.major_service import (
-    DEFAULT_MAJOR,
     get_user_major,
     is_major_authorized,
     extract_major_from_roll,
@@ -216,10 +216,10 @@ async def rollcall_receive_pin(update: Update, context: ContextTypes.DEFAULT_TYP
     await update.message.reply_text(
         f"✅ <b>[{student_major.upper()}] ROLL CALL အောင်မြင်ပါသည်</b>\n"
         f"━━━━━━━━━━━━━━━━━\n"
-        f"🆔 Roll No: <b>{short_roll}</b> (<code>{student.get('roll_no', '')}</code>)\n"
-        f"👤 Name: <b>{student.get('name', 'Unknown')}</b>\n"
+        f"🆔 Roll No: <b>{html.escape(str(short_roll))}</b> (<code>{html.escape(str(student.get('roll_no', '')))}</code>)\n"
+        f"👤 Name: <b>{html.escape(str(student.get('name', 'Unknown')))}</b>\n"
         f"🕒 Time: <code>{now_time}</code>\n"
-        f"📅 Date: <code>{record.get('date', '')}</code>",
+        f"📅 Date: <code>{html.escape(str(record.get('date', '')))}</code>",
         parse_mode=ParseMode.HTML
     )
     return ConversationHandler.END
@@ -346,8 +346,8 @@ async def dates_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         present_list = record.get("present_users", [])
 
         if mode == "show":
-            txt = f"📅 <b>[{record_major.upper()}] ATTENDANCE: {record.get('date', '')}</b>\n"
-            txt += f"🔢 PIN Code: <code>{pin}</code>\n"
+            txt = f"📅 <b>[{html.escape(str(record_major).upper())}] ATTENDANCE: {html.escape(str(record.get('date', '')))}</b>\n"
+            txt += f"🔢 PIN Code: <code>{html.escape(str(pin))}</code>\n"
             txt += f"🟢 တက်ရောက်သူ (Present: {len(present_list)} ဦး):\n━━━━━━━━━━━━━━━━━━\n"
 
             present_list.sort(key=lambda x: extract_roll_number(x))
@@ -355,7 +355,7 @@ async def dates_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             if not present_list:
                 txt += "<i>(တက်ရောက်သူ မရှိပါ)</i>"
             for u in present_list:
-                txt += f"✅ {get_short_roll(u)} - {u.get('name', '')} (<code>{u.get('time', '')}</code>)\n"
+                txt += f"✅ {html.escape(str(get_short_roll(u)))} - {html.escape(str(u.get('name', '')))} (<code>{html.escape(str(u.get('time', '')))}</code>)\n"
 
             kb = [
                 [InlineKeyboardButton("❌ ပျက်ကွက်သူ (Absent) စာရင်းကြည့်ရန်", callback_data=f"vdate_abs_{pin}_{page}")],
@@ -385,14 +385,14 @@ async def dates_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
 
             absent_list.sort(key=lambda x: extract_roll_number(x))
 
-            txt = f"📅 <b>[{record_major.upper()}] ATTENDANCE: {record.get('date', '')}</b>\n"
-            txt += f"🔢 PIN Code: <code>{pin}</code>\n"
+            txt = f"📅 <b>[{html.escape(str(record_major).upper())}] ATTENDANCE: {html.escape(str(record.get('date', '')))}</b>\n"
+            txt += f"🔢 PIN Code: <code>{html.escape(str(pin))}</code>\n"
             txt += f"🔴 ပျက်ကွက်သူ (Absent: {len(absent_list)} ဦး):\n━━━━━━━━━━━━━━━━━━\n"
 
             if not absent_list:
                 txt += "🎉 <i>ကျောင်းသားအားလုံး တက်ရောက်ကြသည်။ (All Present!)</i>"
             for s in absent_list:
-                txt += f"❌ {get_short_roll(s)} - {s.get('name', '')}\n"
+                txt += f"❌ {html.escape(str(get_short_roll(s)))} - {html.escape(str(s.get('name', '')))}\n"
 
             kb = [
                 [InlineKeyboardButton("🟢 တက်ရောက်သူ (Present) စာရင်းကြည့်ရန်", callback_data=f"vdate_show_{pin}_{page}")],

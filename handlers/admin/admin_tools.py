@@ -2,6 +2,7 @@
 
 import os
 import csv
+import html
 import logging
 import asyncio
 from telegram import Update
@@ -23,14 +24,15 @@ async def import_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⚠️ ကျေးဇူးပြု၍ CSV ဖိုင်ကို Reply ပြန်ပြီး /import ရိုက်ပါ။")
         return
 
+    db = get_db()
+    if db is None:
+        await update.message.reply_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
+        return
+
     doc = update.message.reply_to_message.document
     f_path = f"temp_{doc.file_id}.csv"
     f = await context.bot.get_file(doc.file_id)
     await f.download_to_drive(f_path)
-
-    db = get_db()
-    if db is None:
-        return
 
     try:
         count = 0
@@ -96,8 +98,8 @@ async def mention_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     delay = 300
-    custom_text = update.message.text.replace('/mention', '').strip()
-    reason = f"\n📣 <b>{custom_text}</b>" if custom_text else ""
+    custom_text = " ".join(context.args) if context.args else ""
+    reason = f"\n📣 <b>{html.escape(custom_text)}</b>" if custom_text else ""
 
     batch_size = 5
     for i in range(0, len(members), batch_size):
@@ -105,7 +107,8 @@ async def mention_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         txt = "<b>🔔 SYSTEM ALERT</b>\n"
         for m in batch_members:
-            txt += f'<a href="tg://user?id={m["user_id"]}">👤 {m.get("first_name", "Member")[:5]}</a> '
+            fname = html.escape(str(m.get("first_name") or "Member")[:5])
+            txt += f'<a href="tg://user?id={m["user_id"]}">👤 {fname}</a> '
 
         txt += f"{reason}\n<pre>Deleting in {delay//60} mins</pre>"
 

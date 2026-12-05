@@ -291,8 +291,8 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "• <code>/addtutorial</code> — Tutorial အသစ်ဖန်တီးရန်\n"
                 "• <code>/edittask</code> — ရှိပြီးသား Task ပြင်ရန်\n"
                 "• <code>/edittutorial</code> — ရှိပြီးသား Tutorial ပြင်ရန်\n\n"
-                "Task/Tutorial wizard မှ Subject, Due Date, Due Time, reminder lead-hours နဲ့ content-ийг дарааллаар оруулна. အဆင့်တိုင်းက Inline Cancel-ээр အဆုံးлэжနိုင်ပါတယ်.\n"
-                "<i>Class/Task/Tutorial ကို зөвхөн သက်ဆိုင်ရာ Major GP-дသာ ပို့သည်။ Major GP ID မသတ်မှတ်ထားပါက fallback မလုပ်ပါ။</i>"
+                "Task/Tutorial wizard မှ Subject, Due Date, Due Time, reminder lead-hours နှင့် content တို့ကို အဆင့်လိုက် ထည့်သွင်းနိုင်ပါတယ်။ အဆင့်တိုင်းကို Inline Cancel ဖြင့် ရပ်ဆိုင်းနိုင်ပါတယ်။\n"
+                "<i>Class/Task/Tutorial များကို သက်ဆိုင်ရာ Major GP ထဲသို့သာ ပို့ပါသည်။ Major GP ID မသတ်မှတ်ထားပါက fallback မလုပ်ပါ။</i>"
             )
             return await _show_page(query, "📚 EC OPS // ACADEMIC", body, back_to="menu_ec", back_label="⬅️ EC Center")
 

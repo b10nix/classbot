@@ -21,10 +21,12 @@ from services.finance_service import (
     find_student_by_roll_in_major,
     record_student_payment,
     undo_student_payment,
-    extract_paid_amount,
+    get_paid_amount_for_fund,
+    extract_roll_number,
     get_short_roll,
     fund_is_current_semester,
     get_major_semester_context,
+    _same_semester_value,
 )
 
 logger = logging.getLogger(__name__)
@@ -187,7 +189,7 @@ async def _save_new_fund(query, context: ContextTypes.DEFAULT_TYPE, data: dict) 
         f"🆔 Fund ID: <code>{fund_id}</code>\n"
         f"💵 တစ်ဦးချင်း ပေးရမည့်ငွေ: <b>{int(data['target_amount']):,} MMK</b>\n"
         f"👤 တာဝန်ခံ: <b>{_ff_html(data.get('managed_by', 'ec'))}</b>\n\n"
-        "`/pay` မှာ Fund ID ကို ကိုယ်တိုင်ရိုက်စရာမလိုဘဲ ဒီ Fund ကို ရွေးနိုင်ပါပြီ။",
+        "<code>/pay</code> မှာ Fund ID ကို ကိုယ်တိုင်ရိုက်စရာမလိုဘဲ ဒီ Fund ကို ရွေးနိုင်ပါပြီ။",
         parse_mode=ParseMode.HTML,
     )
 
@@ -221,7 +223,7 @@ async def payfund_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def _amount_of_student_fund(student: dict, fund_id: str) -> int:
-    return extract_paid_amount((student.get("paid_funds") or {}).get(fund_id, 0))
+    return get_paid_amount_for_fund(student, fund_id)
 
 
 def _normalise_batch_rolls(raw: str) -> tuple[list[str], list[str], list[str]]:
@@ -575,10 +577,41 @@ async def fund_flow_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         amount = int(data["amount"])
         admin_name = update.effective_user.username or update.effective_user.first_name or str(update.effective_user.id)
         successes, failed = [], []
-        for item in data.get("eligible_students", []):
+        eligible_items = data.get("eligible_students", [])
+        requested_rolls = sorted({int(item["query_roll"]) for item in eligible_items})
+        student_by_roll = {}
+        batch_lookup_ok = False
+        if requested_rolls and db is not None:
+            # Numeric batch input accepts short rolls only. Match both the
+            # canonical integer field and legacy roll_no suffixes in one query.
+            suffixes = "|".join(f"0*{number}" for number in requested_rolls)
+            batch_query = {
+                "$and": [
+                    build_major_filter(major),
+                    {"$or": [
+                        {"roll_number": {"$in": requested_rolls}},
+                        {"roll_no": {"$regex": rf"(?:^|-)(?:{suffixes})$", "$options": "i"}},
+                    ]},
+                ]
+            }
             try:
-                student = await find_student_by_roll_in_major(item["query_roll"], major)
-            except (RollNumberError, CrossMajorAccessError):
+                batch_students = await db.student_info.find(batch_query).to_list(length=None)
+                for candidate in batch_students:
+                    student_by_roll.setdefault(extract_roll_number(candidate), candidate)
+                batch_lookup_ok = True
+            except Exception:
+                # Keep payment availability if the prefetch query has an issue;
+                # fall back to the previously-used per-roll lookup.
+                logger.exception("Batch student prefetch failed for major=%s", major)
+
+        for item in eligible_items:
+            try:
+                roll_number = int(item["query_roll"])
+                if batch_lookup_ok:
+                    student = student_by_roll.get(roll_number)
+                else:
+                    student = await find_student_by_roll_in_major(item["query_roll"], major)
+            except (RollNumberError, CrossMajorAccessError, TypeError, ValueError):
                 student = None
             if not student:
                 failed.append((item["roll"], "ကျောင်းသားကို ပြန်ရှာမတွေ့ပါ"))
@@ -682,9 +715,9 @@ async def undo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.exception("Audit log failed for payment undo")
 
     await update.message.reply_text(
-        f"⏪ <b>[{info['major']}] လုပ်ဆောင်ချက် ပြန်လည်ရုပ်သိမ်းပြီးပါပြီ (Undo)</b>\n━━━━━━━━━━━━━━━━━━\n"
-        f"👤 ကျောင်းသား: {info['name']} (<code>{info['roll_no']}</code>)\n"
-        f"🗑 ဖျက်လိုက်သော သွင်းငွေ: <b>{info['revert_amount']:,} MMK</b> <i>({info['tx_date']})</i>\n"
+        f"⏪ <b>[{_ff_html(info['major'])}] လုပ်ဆောင်ချက် ပြန်လည်ရုပ်သိမ်းပြီးပါပြီ (Undo)</b>\n━━━━━━━━━━━━━━━━━━\n"
+        f"👤 ကျောင်းသား: {_ff_html(info['name'])} (<code>{_ff_html(info['roll_no'])}</code>)\n"
+        f"🗑 ဖျက်လိုက်သော သွင်းငွေ: <b>{info['revert_amount']:,} MMK</b> <i>({_ff_html(info['tx_date'])})</i>\n"
         f"💰 ယခု ကျန်ရှိငွေ: <b>{info['new_paid']:,} MMK</b>",
         parse_mode=ParseMode.HTML
     )
@@ -712,7 +745,7 @@ async def setphone_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if db is None:
         return await update.message.reply_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
     await db.student_info.update_one({"_id": student["_id"]}, {"$set": {"phone": phone}})
-    await update.message.reply_text(f"✅ <b>{student.get('name')}</b> (<code>{student.get('roll_no')}</code>) ၏ ဖုန်းနံပါတ် ပြင်ဆင်ပြီးပါပြီ။", parse_mode=ParseMode.HTML)
+    await update.message.reply_text(f"✅ <b>{_ff_html(student.get('name'))}</b> (<code>{_ff_html(student.get('roll_no'))}</code>) ၏ ဖုန်းနံပါတ် ပြင်ဆင်ပြီးပါပြီ။", parse_mode=ParseMode.HTML)
 
 
 async def settg_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -738,7 +771,7 @@ async def settg_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if db is None:
         return await update.message.reply_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
     await db.student_info.update_one({"_id": student["_id"]}, {"$set": {"tg_username": username}})
-    await update.message.reply_text(f"✅ <b>{student.get('name')}</b> (<code>{student.get('roll_no')}</code>) ၏ Telegram Username ပြင်ဆင်ပြီးပါပြီ။", parse_mode=ParseMode.HTML)
+    await update.message.reply_text(f"✅ <b>{_ff_html(student.get('name'))}</b> (<code>{_ff_html(student.get('roll_no'))}</code>) ၏ Telegram Username ပြင်ဆင်ပြီးပါပြီ။", parse_mode=ParseMode.HTML)
 
 
 async def history_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -756,19 +789,21 @@ async def history_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await update.message.reply_text(f"⚠️ {e}", parse_mode=ParseMode.HTML)
 
     if not student:
-        return await update.message.reply_text(f"⚠️ <b>[{major.upper()}]</b> တွင် Roll <code>{roll_query}</code> ကျောင်းသားကို ရှာမတွေ့ပါ။", parse_mode=ParseMode.HTML)
+        return await update.message.reply_text(f"⚠️ <b>[{major.upper()}]</b> တွင် Roll <code>{_ff_html(roll_query)}</code> ကျောင်းသားကို ရှာမတွေ့ပါ။", parse_mode=ParseMode.HTML)
 
     history = student.get("payment_history", [])
     if not history:
-        return await update.message.reply_text(f"⚠️ <b>{student.get('name')}</b> တွင် ငွေသွင်းမှတ်တမ်း မရှိသေးပါ။", parse_mode=ParseMode.HTML)
+        return await update.message.reply_text(f"⚠️ <b>{_ff_html(student.get('name'))}</b> တွင် ငွေသွင်းမှတ်တမ်း မရှိသေးပါ။", parse_mode=ParseMode.HTML)
 
-    msg = f"📜 <b>[{major.upper()}] Payment History for {student.get('name')} ({student.get('roll_no')})</b>\n━━━━━━━━━━━━━━━━━━\n"
+    msg = f"📜 <b>[{major.upper()}] Payment History for {_ff_html(student.get('name'))} ({_ff_html(student.get('roll_no'))})</b>\n━━━━━━━━━━━━━━━━━━\n"
     for idx, h in enumerate(history, 1):
-        snap = f" [{h['roll_no_snapshot']}]" if h.get("roll_no_snapshot") else ""
-        msg += f"{idx}. <b>{str(h.get('fund_id', '')).upper()}</b> - {h.get('amount', 0):,} MMK{snap}\n"
-        msg += f"   📅 Date: {h.get('date')}\n"
-        msg += f"   👤 Received By: <code>{h.get('received_by', 'Unknown Admin')}</code>\n\n"
+        snap = f" [{_ff_html(h['roll_no_snapshot'])}]" if h.get("roll_no_snapshot") else ""
+        msg += f"{idx}. <b>{_ff_html(str(h.get('fund_id', '')).upper())}</b> - {int(h.get('amount') or 0):,} MMK{snap}\n"
+        msg += f"   📅 Date: {_ff_html(h.get('date'))}\n"
+        msg += f"   👤 Received By: <code>{_ff_html(h.get('received_by', 'Unknown Admin'))}</code>\n\n"
 
+    if len(msg) > 3900:
+        msg = msg[:3800] + "\n…\n<i>မှတ်တမ်းရှည်လွန်းသဖြင့် အတိုချုံ့ပြထားသည်။</i>"
     await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
 
 # ========================= INLINE FUND MANAGEMENT (/funds) =========================
@@ -984,12 +1019,11 @@ async def fund_manage_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         return await _fund_manage_view(query, context, major, action.split(":", 1)[1])
 
     bits_for_action = action.split(":")
-    if bits_for_action[0] in {"manager", "mode"}:
-        fund_id = bits_for_action[1] if len(bits_for_action) > 1 else ""
-    else:
-        fund_id = bits_for_action[1] if len(bits_for_action) > 1 else ""
+    fund_id = bits_for_action[1] if len(bits_for_action) > 1 else ""
     db = get_db(major=major)
-    fund = await db.funds.find_one({"$and": [build_fund_major_filter(major), {"fund_id": fund_id}]}) if db is not None else None
+    if db is None:
+        return await query.edit_message_text("❌ Database ချိတ်ဆက်မှု မရပါ။")
+    fund = await db.funds.find_one({"$and": [build_fund_major_filter(major), {"fund_id": fund_id}]})
     if not fund:
         return await query.edit_message_text("⚠️ Fund မတွေ့ပါ။ `/funds` ကို ပြန်ဖွင့်ပါ။")
     status = fund.get("status", "active")
@@ -1040,7 +1074,8 @@ async def fund_manage_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         if len(bits) != 3 or not bits[2].isdigit():
             return await query.edit_message_text("Callback data မမှန်ပါ။")
         fund_id, ec_id = bits[1], int(bits[2])
-        ec = await get_db().ec_roles.find_one({"user_id": ec_id, "major": major, "active": {"$ne": False}})
+        shared_db = get_db()
+        ec = await shared_db.ec_roles.find_one({"user_id": ec_id, "major": major, "active": {"$ne": False}}) if shared_db is not None else None
         if not ec:
             return await query.edit_message_text("ရွေးထားတဲ့ EC သည် ဒီ Major မှာ Active မဖြစ်တော့ပါ။")
         old = fund.get("manager_user_id")
@@ -1081,7 +1116,8 @@ async def fund_manage_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         if len(bits) != 3 or not bits[2].isdigit():
             return await query.edit_message_text("EC ရွေးချယ်မှု မမှန်ပါ။")
         fund_id, ec_id = bits[1], int(bits[2])
-        ec = await get_db().ec_roles.find_one({"user_id": ec_id, "major": major, "active": {"$ne": False}})
+        shared_db = get_db()
+        ec = await shared_db.ec_roles.find_one({"user_id": ec_id, "major": major, "active": {"$ne": False}}) if shared_db is not None else None
         if not ec:
             # Legacy CEIT members may exist only in the compatibility mapping.
             ec = next((row for row in await _active_ecs_for_major(major) if int(row.get("user_id", 0)) == ec_id), None)
@@ -1117,7 +1153,7 @@ async def fund_manage_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         current_semester, current_year = await get_major_semester_context(major)
         fund_semester = fund.get("semester")
         fund_year = fund.get("academic_year")
-        if current_semester is not None and fund_semester is not None and str(current_semester) != str(fund_semester):
+        if current_semester is not None and fund_semester is not None and not _same_semester_value(current_semester, fund_semester):
             return await query.edit_message_text("⚠️ ဒီ Fund က အရင် Semester ကဖြစ်လို့ ပြန်ဖွင့်မရပါ။ လက်ရှိ Semester အတွက် Fund အသစ်ဖန်တီးပါ။")
         if current_year and fund_year and str(current_year) != str(fund_year):
             return await query.edit_message_text("⚠️ ဒီ Fund က အရင် Academic Year ကဖြစ်လို့ ပြန်ဖွင့်မရပါ။")

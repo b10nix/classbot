@@ -1,4 +1,5 @@
 import os
+import html
 import random
 import httpx
 import logging
@@ -10,6 +11,7 @@ from telegram.ext import ContextTypes
 
 from database.db import get_db
 from utils.constants import CLASS_GROUP_IDS
+from utils.helpers import schedule_delete
 
 logger = logging.getLogger(__name__)
 
@@ -24,11 +26,11 @@ async def get_weather_data() -> dict | None:
         return None
 
     url = (
-    "http://api.openweathermap.org/data/2.5/weather"
-    f"?lat={LATITUDE}"
-    f"&lon={LONGITUDE}"
-    f"&appid={WEATHER_API_KEY}"
-    "&units=metric"
+        "https://api.openweathermap.org/data/2.5/weather"
+        f"?lat={LATITUDE}"
+        f"&lon={LONGITUDE}"
+        f"&appid={WEATHER_API_KEY}"
+        "&units=metric"
     )
 
     async with httpx.AsyncClient(
@@ -38,7 +40,7 @@ async def get_weather_data() -> dict | None:
             resp = await client.get(url)
             resp.raise_for_status()
             return resp.json()
-        except Exception as e:
+        except Exception:
             logger.exception("Weather API request failed")
 
     return None
@@ -111,8 +113,8 @@ async def format_weather_msg():
         "━━━━━━━━━━━━━━━━━━\n"
         f"🌡️ လက်ရှိအပူချိန်: <b>{temp}°C</b> (ခံစားရမှု: {feels_like}°C)\n"
         f"📈 အမြင့်ဆုံး: {temp_max}°C | 📉 အနိမ့်ဆုံး: {temp_min}°C\n"
-        f"☁️ အခြေအနေ: {desc}\n\n"
-        f"💡 <b>Tips:</b> <i>{tip}</i>"
+        f"☁️ အခြေအနေ: {html.escape(str(desc))}\n\n"
+        f"💡 <b>Tips:</b> <i>{html.escape(str(tip))}</i>"
     )
 
 
@@ -122,33 +124,7 @@ async def weather_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     msg = await format_weather_msg()
     sent_msg = await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
-
-    context.job_queue.run_once(
-        auto_delete_weather,
-        60,
-        chat_id=chat_id,
-        data=sent_msg.message_id,
-    )
-
-    try:
-        context.job_queue.run_once(
-            auto_delete_weather,
-            60,
-            chat_id=chat_id,
-            data=user_msg_id,
-        )
-    except Exception:
-        pass
-
-
-async def auto_delete_weather(context: ContextTypes.DEFAULT_TYPE):
-    chat_id = context.job.chat_id
-    msg_id = context.job.data
-
-    try:
-        await context.bot.delete_message(chat_id=chat_id, message_id=msg_id)
-    except Exception:
-        pass
+    schedule_delete(context, chat_id, [sent_msg.message_id, user_msg_id], 60)
 
 
 async def morning_weather_alert(context: ContextTypes.DEFAULT_TYPE):
@@ -173,12 +149,6 @@ async def morning_weather_alert(context: ContextTypes.DEFAULT_TYPE):
                 text=final_msg,
                 parse_mode=ParseMode.HTML,
             )
-
-            context.job_queue.run_once(
-                auto_delete_weather,
-                delay_seconds,
-                chat_id=gid,
-                data=sent_msg.message_id,
-            )
+            schedule_delete(context, gid, sent_msg.message_id, int(delay_seconds))
         except Exception as e:
             logger.error(f"Weather Alert Error for {gid}: {e}")

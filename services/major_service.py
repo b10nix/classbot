@@ -318,9 +318,11 @@ async def ensure_multi_major_migration() -> None:
             await database.student_info.create_index([("major", 1), ("roll_number", 1)])
             await database.student_info.create_index([("major", 1), ("roll_no", 1)])
             await database.student_info.create_index([("internal_id", 1)])
-            await database.academic_settings.create_index([("major", 1)], unique=True)
             await database.funds.create_index([("major", 1), ("fund_id", 1)])
             await database.ec_ledgers.create_index([("major", 1), ("ec_id", 1)])
+            # Create the uniqueness constraint last: legacy duplicate settings
+            # should not prevent the other query indexes from being installed.
+            await database.academic_settings.create_index([("major", 1)], unique=True)
             logger.info("Verified multi-major indexes/schema for %s", database_label)
         except Exception:
             logger.exception("Multi-major schema check failed for %s", database_label)

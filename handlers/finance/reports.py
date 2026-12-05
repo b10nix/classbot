@@ -6,63 +6,354 @@ import csv
 import re
 import logging
 import html
-from datetime import datetime
+from datetime import datetime, timezone
 from telegram import Update, InputFile, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import ContextTypes
+from telegram.ext import ContextTypes, ConversationHandler
 from telegram.constants import ParseMode
+from telegram.error import RetryAfter
 
 from database.db import get_db
 from utils.auth import is_super_admin
 from utils.constants import MAJORS
 from services.audit_service import log_audit
 from services.major_service import get_user_major, is_major_authorized
+from services.roll_number_service import normalize_semester_input, parse_roll_number, RollNumberError
 from services.finance_service import (
     build_major_filter,
     build_fund_major_filter,
-    extract_paid_amount,
     extract_roll_number,
+    get_paid_amount_for_fund,
     compute_vault_summary,
     build_excel_fund_report,
     get_major_semester_context,
     fund_is_current_semester,
+    sanitize_spreadsheet_cell,
 )
 
 logger = logging.getLogger(__name__)
 
 
 # ================= 📋 ကျောင်းသားစာရင်းကြည့်ရန် (/list) =================
-async def list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    major = await get_user_major(user_id)
-    if not await is_major_authorized(user_id, major):
+# Conversation state used only while an EC enters the official student count.
+LIST_TOTAL_STUDENTS = 8801
+_LIST_CONTEXT_KEYS = (
+    "list_expected_major",
+    "list_expected_semester",
+    "list_expected_academic_year",
+)
+
+
+def _semester_key(value):
+    """Normalize Arabic/Roman semester labels so stored list totals are term-scoped."""
+    if value is None or str(value).strip() == "":
+        return None
+    try:
+        return normalize_semester_input(value)[0]
+    except (RollNumberError, TypeError, ValueError):
+        return str(value).strip().upper()
+
+
+def _year_key(value):
+    if value is None or str(value).strip() == "":
+        return None
+    return str(value).strip()
+
+
+def _expected_count_matches_context(settings: dict | None) -> int | None:
+    """Return the saved total only if it belongs to the current semester/year."""
+    if not settings or "list_total_students" not in settings:
+        return None
+
+    try:
+        total = int(settings.get("list_total_students"))
+    except (TypeError, ValueError):
+        return None
+    if not 1 <= total <= 999:
+        return None
+
+    current_semester = _semester_key(settings.get("current_semester"))
+    saved_semester = _semester_key(settings.get("list_total_semester"))
+    current_year = _year_key(settings.get("academic_year"))
+    saved_year = _year_key(settings.get("list_total_academic_year"))
+    if current_semester != saved_semester or current_year != saved_year:
+        return None
+    return total
+
+
+def _student_matches_semester(student: dict, active_semester) -> bool:
+    """Exclude records explicitly belonging to an older/different semester.
+
+    Legacy numeric-only roll records without a semester field remain eligible,
+    because their semester cannot be derived from the roll string itself.
+    """
+    if active_semester is None:
+        return True
+
+    student_semester = _semester_key(student.get("current_semester"))
+    if student_semester is not None and student_semester != active_semester:
+        return False
+
+    raw_roll = student.get("roll_no") or student.get("roll_number_str") or student.get("roll_number")
+    if raw_roll is not None:
+        try:
+            parsed = parse_roll_number(str(raw_roll))
+            roll_semester = parsed.get("semester")
+            if roll_semester is not None and _semester_key(roll_semester) != active_semester:
+                return False
+        except (RollNumberError, TypeError, ValueError):
+            pass
+    return True
+
+
+def _prefer_student_record(records: list[dict]) -> dict:
+    """Prefer the same-roll record connected to Telegram when legacy duplicates exist."""
+    return sorted(
+        records,
+        key=lambda student: bool(student.get("tg_id") or student.get("user_id")),
+        reverse=True,
+    )[0]
+
+
+async def _send_list_lines(message, title: str, lines: list[str], max_chars: int = 3500) -> None:
+    """Send long roll/name sections in multiple Telegram-safe messages."""
+    if not lines:
         return
 
+    current_title = title
+    chunk = [current_title]
+    chunk_length = len(current_title)
+    for line in lines:
+        next_length = len(line) + 1
+        if chunk_length + next_length > max_chars and len(chunk) > 1:
+            await message.reply_text("\n".join(chunk))
+            current_title = f"{title} (ဆက်လက်)"
+            chunk = [current_title]
+            chunk_length = len(current_title)
+        chunk.append(line)
+        chunk_length += next_length
+    if len(chunk) > 1:
+        await message.reply_text("\n".join(chunk))
+
+
+async def list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """First /list asks for the official student count; later calls show the report."""
+    if not update.effective_user or not update.effective_message:
+        return ConversationHandler.END
+
+    user_id = update.effective_user.id
+    major = await get_user_major(user_id)
+    if not major or not await is_major_authorized(user_id, major):
+        await update.effective_message.reply_text("⛔ သက်ဆိုင်ရာ Major EC/Admin များသာ /list ကို အသုံးပြုနိုင်ပါသည်။")
+        return ConversationHandler.END
+
     db = get_db(major=major)
-    students = await db.student_info.find(build_major_filter(major)).to_list(length=None)
-    if not students:
-        return await update.message.reply_text(f"📭 <b>[{major.upper()}]</b> တွင် ကျောင်းသားစာရင်း မရှိသေးပါ။", parse_mode=ParseMode.HTML)
+    if db is None:
+        await update.effective_message.reply_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
+        return ConversationHandler.END
 
-    registered_nums = {
-        extract_roll_number(s.get("roll_no", ""))
-        for s in students
-        if extract_roll_number(s.get("roll_no", "")) != 9999
-    }
-    max_roll = max(registered_nums) if registered_nums else 59
-    if max_roll < 59:
-        max_roll = 59
+    settings = await db.academic_settings.find_one({"major": major}) or {"major": major}
+    expected_total = _expected_count_matches_context(settings)
+    if expected_total is None:
+        context.user_data["list_expected_major"] = major
+        context.user_data["list_expected_semester"] = _semester_key(settings.get("current_semester"))
+        context.user_data["list_expected_academic_year"] = _year_key(settings.get("academic_year"))
+        semester_text = settings.get("current_semester")
+        year_text = settings.get("academic_year")
+        context_text = ""
+        if semester_text is not None:
+            context_text += f"\n📚 Semester: {html.escape(str(semester_text))}"
+        if year_text:
+            context_text += f"\n🗓 Academic Year: {html.escape(str(year_text))}"
 
-    missing_rolls = [i for i in range(1, max_roll + 1) if i not in registered_nums]
-    missing_str = ", ".join([f"{i:02d}" for i in missing_rolls])
+        await update.effective_message.reply_text(
+            f"📝 <b>[{html.escape(major.upper())}] မေဂျာအတွက် ကျောင်းသားဦးရေ သတ်မှတ်ရန်</b>\n\n"
+            f"ဒီ Semester မှာ ကျောင်းသားစုစုပေါင်း ဘယ်နှယောက်ရှိပါသလဲ။{context_text}\n\n"
+            "ကျောင်းသားဦးရေကို ဂဏန်းနဲ့ပဲ ပို့ပေးပါ။ ဥပမာ <code>75</code>\n"
+            "ဒီအရေအတွက်ကို Roll <code>01</code> ကနေ နောက်ဆုံး Roll အထိ အခြေခံအဖြစ် သိမ်းထားပါမယ်။\n\n"
+            "ပယ်ဖျက်ရန် /cancel ကိုနှိပ်ပါ။",
+            parse_mode=ParseMode.HTML,
+        )
+        return LIST_TOTAL_STUDENTS
 
-    msg = (
-        f"📊 <b>[{major.upper()}] ကျောင်းသား စာရင်းသွင်းမှု အခြေအနေ</b>\n━━━━━━━━━━━━━━━━━━━━━\n\n"
-        f"🔹 <b>စာရင်းသွင်းပြီးသူ:</b> {len(students)} ယောက်\n"
-        f"🔹 <b>စာရင်းသွင်းရန် ကျန်ရှိသူ:</b> {len(missing_rolls)} ယောက်\n\n"
-        "⏳ <b>စာရင်းသွင်းရန် ကျန်သေးသည့် ခုံနံပါတ်များ:</b>\n"
-        f"<code>{missing_str if missing_str else 'အားလုံးသွင်းပြီးပါပြီ 🎉'}</code>"
+    await _show_list_report(update, context, major, db, settings, expected_total)
+    return ConversationHandler.END
+
+
+async def list_receive_total(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Persist the EC-provided total for this major and semester context."""
+    if not update.effective_user or not update.effective_message:
+        return ConversationHandler.END
+
+    major_from_prompt = context.user_data.get("list_expected_major")
+    user_id = update.effective_user.id
+    current_major = await get_user_major(user_id)
+    if (
+        not major_from_prompt
+        or current_major != major_from_prompt
+        or not await is_major_authorized(user_id, current_major)
+    ):
+        for key in _LIST_CONTEXT_KEYS:
+            context.user_data.pop(key, None)
+        await update.effective_message.reply_text(
+            "⚠️ Major သို့မဟုတ် Permission ပြောင်းလဲသွားပါသည်။ /list ကို ပြန်ခေါ်ပြီး စတင်ပါ။"
+        )
+        return ConversationHandler.END
+
+    raw_value = (update.effective_message.text or "").strip()
+    if not raw_value.isdigit():
+        await update.effective_message.reply_text(
+            "⚠️ ကျောင်းသားဦးရေကို ဂဏန်းနဲ့ပဲ ထည့်ပါ။ ဥပမာ 75။\n/cancel ဖြင့် ပယ်ဖျက်နိုင်ပါတယ်။"
+        )
+        return LIST_TOTAL_STUDENTS
+
+    total = int(raw_value)
+    if not 1 <= total <= 999:
+        await update.effective_message.reply_text("⚠️ ကျောင်းသားဦးရေကို 1 ကနေ 999 အတွင်း ထည့်ပါ။")
+        return LIST_TOTAL_STUDENTS
+
+    db = get_db(major=major_from_prompt)
+    if db is None:
+        await update.effective_message.reply_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။ ခဏနောက်မှ ပြန်စမ်းပါ။")
+        return ConversationHandler.END
+
+    settings = await db.academic_settings.find_one({"major": major_from_prompt}) or {"major": major_from_prompt}
+    active_semester = _semester_key(settings.get("current_semester"))
+    active_year = _year_key(settings.get("academic_year"))
+    if (
+        active_semester != context.user_data.get("list_expected_semester")
+        or active_year != context.user_data.get("list_expected_academic_year")
+    ):
+        for key in _LIST_CONTEXT_KEYS:
+            context.user_data.pop(key, None)
+        await update.effective_message.reply_text(
+            "⚠️ သင်အရေအတွက်ထည့်နေစဉ် Semester/Academic Year ပြောင်းသွားပါတယ်။ /list ကို ပြန်ခေါ်ပြီး အရေအတွက်အသစ် သတ်မှတ်ပါ။"
+        )
+        return ConversationHandler.END
+
+    now = datetime.now(timezone.utc)
+    await db.academic_settings.update_one(
+        {"major": major_from_prompt},
+        {"$set": {
+            "major": major_from_prompt,
+            "list_total_students": total,
+            "list_total_semester": active_semester,
+            "list_total_academic_year": active_year,
+            "list_total_set_by": user_id,
+            "list_total_set_at": now,
+        }},
+        upsert=True,
     )
-    await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
 
+    for key in _LIST_CONTEXT_KEYS:
+        context.user_data.pop(key, None)
+
+    await update.effective_message.reply_text(
+        f"✅ <b>[{html.escape(major_from_prompt.upper())}] ကျောင်းသားဦးရေ သတ်မှတ်ပြီးပါပြီ။</b>\n\n"
+        f"🎓 စုစုပေါင်းကျောင်းသား: <b>{total}</b> ယောက်\n"
+        f"🔢 စစ်ဆေးမည့် Roll Range: <code>01–{total:02d}</code>\n\n"
+        "Register ပြီးသူနဲ့ ကျန်နေတဲ့ Roll No. တွေကို ကြည့်ရန် <code>/list</code> ကို နောက်တစ်ကြိမ်နှိပ်ပါ။",
+        parse_mode=ParseMode.HTML,
+    )
+    return ConversationHandler.END
+
+
+async def list_cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    for key in _LIST_CONTEXT_KEYS:
+        context.user_data.pop(key, None)
+    if update.effective_message:
+        await update.effective_message.reply_text("✅ /list အတွက် ကျောင်းသားဦးရေ သတ်မှတ်ခြင်းကို ပယ်ဖျက်လိုက်ပါပြီ။")
+    return ConversationHandler.END
+
+
+async def _show_list_report(update, context, major: str, db, settings: dict, expected_total: int) -> None:
+    raw_students = await db.student_info.find(build_major_filter(major)).to_list(length=None)
+    active_semester = _semester_key(settings.get("current_semester"))
+    students = [
+        student for student in raw_students
+        if _student_matches_semester(student, active_semester)
+    ]
+
+    records_by_roll: dict[int, list[dict]] = {}
+    invalid_records: list[dict] = []
+    for student in students:
+        roll_number = extract_roll_number(student)
+        if roll_number == 9999 or roll_number < 1:
+            invalid_records.append(student)
+            continue
+        if 1 <= roll_number <= expected_total:
+            records_by_roll.setdefault(roll_number, []).append(student)
+
+    registered_rolls = sorted(records_by_roll)
+    registered_set = set(registered_rolls)
+    missing_rolls = [roll for roll in range(1, expected_total + 1) if roll not in registered_set]
+    duplicate_rolls = sorted(roll for roll, rows in records_by_roll.items() if len(rows) > 1)
+    out_of_range_rolls = sorted({
+        roll for student in students
+        if (roll := extract_roll_number(student)) != 9999 and roll > expected_total
+    })
+    telegram_linked_rolls = sum(
+        1 for rows in records_by_roll.values()
+        if any(row.get("tg_id") or row.get("user_id") for row in rows)
+    )
+
+    semester_text = f"Semester {settings.get('current_semester')}" if settings.get("current_semester") is not None else "Semester မသတ်မှတ်ထား"
+    year_text = f" · Academic Year {settings.get('academic_year')}" if settings.get("academic_year") else ""
+    summary = (
+        f"📊 <b>[{html.escape(major.upper())}] Student Registration Status</b>\n"
+        f"📚 {html.escape(semester_text + year_text)}\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"🎓 သတ်မှတ်ထားသော ကျောင်းသားဦးရေ: <b>{expected_total}</b> ယောက်\n"
+        f"✅ Roll No. register ပြီးသူ: <b>{len(registered_rolls)}</b> ယောက်\n"
+        f"❌ Register မလုပ်ရသေးသူ: <b>{len(missing_rolls)}</b> ယောက်\n"
+        f"📱 Telegram account ချိတ်ထားသော Roll: <b>{telegram_linked_rolls}</b> ခု\n"
+        f"🔢 Roll Range: <code>01–{expected_total:02d}</code>\n"
+        f"📄 စစ်ဆေးထားသော database records: <b>{len(students)}</b> ခု"
+    )
+    if duplicate_rolls:
+        duplicate_label = ", ".join(f"{roll:02d}" for roll in duplicate_rolls[:30])
+        if len(duplicate_rolls) > 30:
+            duplicate_label += f" … (+{len(duplicate_rolls) - 30} ခု)"
+        summary += f"\n⚠️ Duplicate Roll No. ({len(duplicate_rolls)}): <code>{html.escape(duplicate_label)}</code>"
+    if out_of_range_rolls:
+        out_of_range_label = ", ".join(f"{roll:02d}" for roll in out_of_range_rolls[:30])
+        if len(out_of_range_rolls) > 30:
+            out_of_range_label += f" … (+{len(out_of_range_rolls) - 30} ခု)"
+        summary += f"\n⚠️ သတ်မှတ်ထားသော range ကျော်နေသော Roll ({len(out_of_range_rolls)}): <code>{html.escape(out_of_range_label)}</code>"
+    if invalid_records:
+        summary += f"\n⚠️ Roll Number မဖတ်နိုင်သော record: <b>{len(invalid_records)}</b> ခု"
+
+    await update.effective_message.reply_text(summary, parse_mode=ParseMode.HTML)
+
+    registered_lines = []
+    for roll in registered_rolls:
+        student = _prefer_student_record(records_by_roll[roll])
+        name = str(student.get("name") or "အမည်မသိ")
+        registered_lines.append(f"{roll:02d} — {name}")
+    await _send_list_lines(
+        update.effective_message,
+        f"✅ Register ပြီးထားသော ကျောင်းသားများ ({len(registered_rolls)} Roll)",
+        registered_lines,
+    )
+
+    missing_lines = []
+    for start in range(0, len(missing_rolls), 20):
+        missing_lines.append(", ".join(f"{roll:02d}" for roll in missing_rolls[start:start + 20]))
+    if missing_rolls:
+        await _send_list_lines(
+            update.effective_message,
+            f"❌ Register မလုပ်ရသေးသော Roll No. များ ({len(missing_rolls)} ခု)",
+            missing_lines,
+        )
+    else:
+        await update.effective_message.reply_text(
+            f"🎉 Roll 01 မှ {expected_total:02d} အထိ အားလုံး Register လုပ်ပြီးပါပြီ။"
+        )
+
+    if missing_rolls:
+        await update.effective_message.reply_text(
+            "ℹ️ Database ထဲမှာ မရှိသေးတဲ့ ကျောင်းသားတွေရဲ့ အမည်ကို စုစုပေါင်းဦးရေတစ်ခုတည်းနဲ့ မသိနိုင်ပါ။ "
+            "လက်ရှိပြထားတာက register မတွေ့သေးတဲ့ Roll No. များဖြစ်ပါတယ်။ အမည်နဲ့ပါ သိချင်ရင် Official Student Roll List ကို ထည့်သွင်းဖို့လိုပါတယ်။"
+        )
 
 # ================= 🏠 အဆောင်နေ ကျောင်းသားများ (/hostel) =================
 async def hostel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -72,6 +363,8 @@ async def hostel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     db = get_db(major=major)
+    if db is None:
+        return await update.message.reply_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
     query = {"$and": [build_major_filter(major), {"hostel": {"$in": ["Yes", "yes", True]}}]}
     students = await db.student_info.find(query).sort("roll_no", 1).to_list(length=None)
     if not students:
@@ -79,7 +372,7 @@ async def hostel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     msg = f"🏠 <b>[{major.upper()}] အဆောင်နေ ကျောင်းသားများ</b>\n━━━━━━━━━━━━━━\n"
     for s in students:
-        msg += f"🔹 {s.get('roll_no')} - {s.get('name')}\n"
+        msg += f"🔹 {html.escape(str(s.get('roll_no') or ''))} - {html.escape(str(s.get('name') or 'Unknown'))}\n"
     await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
 
 
@@ -87,25 +380,95 @@ async def hostel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def vault_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     major = await get_user_major(user_id)
+
     if not major or not await is_major_authorized(user_id, major):
-        return await update.message.reply_text("⛔ သက်ဆိုင်ရာ Major EC/Admin များသာ Finance Vault ကို ကြည့်ခွင့်ရှိသည်။")
+        return await update.message.reply_text(
+            "⛔ သက်ဆိုင်ရာ Major EC/Admin များသာ Finance Vault ကို ကြည့်ခွင့်ရှိသည်။"
+        )
 
     db = get_db(major=major)
     if db is None:
-        return await update.message.reply_text("❌ Database connection error.")
+        return await update.message.reply_text(
+            "❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။"
+        )
 
     v = await compute_vault_summary(major)
 
-    msg = (
-        f"🏦 <b>[{v['major']}] VAULT (လက်ရှိ ရန်ပုံငွေ အခြေအနေ)</b>\n"
-        f"━━━━━━━━━━━━━━\n"
-        f"💰 <b>Carry-over Balance ({v['semester_label']}):</b> {v['carry_over_amount']:,.0f} MMK\n\n"
-        f"📥 <b>စုစုပေါင်း ကောက်ခံရငွေ:</b> {v['total_collected']:,.0f} MMK\n"
-        f"📤 <b>EC များ သုံးစွဲပြီးငွေ:</b> {v['total_spent']:,.0f} MMK\n"
-        f"📊 <b>လက်ကျန်ငွေ (Net Balance):</b> {v['net_balance']:,.0f} MMK"
-    )
-    await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+    fund_name_map = v.get("fund_name_map", {})
+    active_fund_totals = v.get("active_fund_totals", {})
+    archived_fund_totals = v.get("archived_fund_totals", {})
 
+    lines = [
+        f"🏦 <b>[{html.escape(str(v['major']))}] VAULT · ရန်ပုံငွေ အခြေအနေ</b>",
+        "━━━━━━━━━━━━━━━━━━",
+        "",
+        "🎯 <b>လက်ရှိ ရန်ပုံငွေ ရငွေစာရင်း</b>",
+    ]
+
+    if active_fund_totals:
+        for fund_id, amount in sorted(
+            active_fund_totals.items(),
+            key=lambda item: str(
+                fund_name_map.get(item[0], item[0])
+            ).casefold(),
+        ):
+            name = html.escape(
+                str(fund_name_map.get(fund_id, fund_id))
+            )
+            lines.append(f"💰 {name}: <b>{amount:,.0f} MMK</b>")
+    else:
+        lines.append("<i>လက်ရှိ ကောက်ခံထားသော ရန်ပုံငွေ မရှိသေးပါ။</i>")
+
+    lines.extend([
+        "",
+        f"📥 <b>စုစုပေါင်း ကောက်ခံရငွေ: "
+        f"{v.get('total_collected', 0):,.0f} MMK</b>",
+    ])
+
+    carry_over = v.get("carry_over_amount", 0)
+    if carry_over:
+        semester_label = html.escape(
+            str(v.get("semester_label", "Current"))
+        )
+        lines.append(
+            f"📦 ယခင်ကာလမှ လက်ကျန်ယူလာငွေ "
+            f"({semester_label}): <b>{carry_over:,.0f} MMK</b>"
+        )
+
+    lines.extend([
+        f"📤 <b>EC များ သုံးစွဲပြီးငွေ: "
+        f"{v.get('total_spent', 0):,.0f} MMK</b>",
+        f"💵 <b>လက်ကျန်ငွေ (Net Balance): "
+        f"{v.get('net_balance', 0):,.0f} MMK</b>",
+        "",
+        "━━━━━━━━━━━━━━━━━━",
+        "📦 <b>ဆရာမထံ အပ်နှံပြီးသော ရန်ပုံငွေများ</b>",
+    ])
+
+    if archived_fund_totals:
+        for fund_id, amount in sorted(
+            archived_fund_totals.items(),
+            key=lambda item: str(
+                fund_name_map.get(item[0], item[0])
+            ).casefold(),
+        ):
+            name = html.escape(
+                str(fund_name_map.get(fund_id, fund_id))
+            )
+            lines.append(f"📦 {name}: <b>{amount:,.0f} MMK</b>")
+
+        lines.extend([
+            "",
+            f"📊 <b>အပ်နှံပြီး စုစုပေါင်း: "
+            f"{v.get('archived_total', 0):,.0f} MMK</b>",
+        ])
+    else:
+        lines.append("<i>အပ်နှံပြီးသော ရန်ပုံငွေ မှတ်တမ်းမရှိသေးပါ။</i>")
+
+    return await update.effective_message.reply_text(
+        "\n".join(lines),
+        parse_mode=ParseMode.HTML,
+    )
 
 # ================= 📊 ရန်ပုံငွေ အခြေအနေခွဲကြည့်ရန် (/report) =================
 async def report_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -122,6 +485,8 @@ async def report_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     fund_id = context.args[0].lower()
     db = get_db(major=major)
+    if db is None:
+        return await update.message.reply_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
     m_filter = build_major_filter(major)
 
     fund = await db.funds.find_one({"$and": [build_fund_major_filter(major), {"fund_id": re.compile(f"^{re.escape(fund_id)}$", re.IGNORECASE)}]})
@@ -135,8 +500,8 @@ async def report_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     total = 0
 
     for s in students:
-        paid_amount = extract_paid_amount(s.get("paid_funds", {}).get(fund_id, 0))
-        roll = s.get("roll_no", "Unknown")
+        paid_amount = get_paid_amount_for_fund(s, fund_id)
+        roll = str(s.get("roll_no") or "Unknown")
         total += paid_amount
 
         data = {"roll": roll, "roll_num": extract_roll_number(roll), "paid": paid_amount}
@@ -152,11 +517,12 @@ async def report_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     partial_list.sort(key=lambda x: x["roll_num"])
     unpaid_list.sort(key=lambda x: x["roll_num"])
 
-    p_str = ', '.join([x["roll"] for x in paid_list])
-    pt_str = ', '.join([f"{x['roll']} ({x['paid']:,})" for x in partial_list])
-    up_str = ', '.join([x["roll"] for x in unpaid_list])
+    p_str = ', '.join([html.escape(x["roll"]) for x in paid_list])
+    pt_str = ', '.join([f"{html.escape(x['roll'])} ({x['paid']:,})" for x in partial_list])
+    up_str = ', '.join([html.escape(x["roll"]) for x in unpaid_list])
 
-    msg = f"📊 <b>[{major.upper()}] {fund.get('fund_name', fund_id.capitalize())} Report</b>\n━━━━━━━━━━━━━━\n"
+    fund_display = html.escape(str(fund.get('fund_name', fund_id.capitalize())))
+    msg = f"📊 <b>[{major.upper()}] {fund_display} Report</b>\n━━━━━━━━━━━━━━\n"
     msg += f"🟢 <b>Paid ({len(paid_list)}):</b> {p_str if p_str else '-'}\n\n"
     msg += f"🟡 <b>Partial ({len(partial_list)}):</b> {pt_str if pt_str else '-'}\n\n"
     msg += f"🔴 <b>Unpaid ({len(unpaid_list)}):</b> {up_str if up_str else '-'}\n\n"
@@ -180,12 +546,14 @@ async def remind_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     fund_id = context.args[0].lower()
     db = get_db(major=major)
+    if db is None:
+        return await update.message.reply_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
     m_filter = build_major_filter(major)
 
     fund = await db.funds.find_one({"$and": [build_fund_major_filter(major), {"fund_id": re.compile(f"^{re.escape(fund_id)}$", re.IGNORECASE)}]})
     if not fund:
         return await update.message.reply_text(
-            f"⚠️ <b>[{major.upper()}]</b> တွင် <code>{fund_id}</code> အမည်ဖြင့် ရန်ပုံငွေ မရှိပါ။",
+            f"⚠️ <b>[{major.upper()}]</b> တွင် <code>{html.escape(fund_id)}</code> အမည်ဖြင့် ရန်ပုံငွေ မရှိပါ။",
             parse_mode=ParseMode.HTML
         )
 
@@ -208,20 +576,23 @@ async def remind_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             unique_students[r_no] = st
 
     students = list(unique_students.values())
-    await update.message.reply_text(f"⏳ <b>[{major.upper()}] {fund_name}</b> အတွက် သတိပေးစာ စတင်ပို့ဆောင်နေပါသည်...", parse_mode=ParseMode.HTML)
+    await update.message.reply_text(f"⏳ <b>[{major.upper()}] {html.escape(str(fund_name))}</b> အတွက် သတိပေးစာ စတင်ပို့ဆောင်နေပါသည်...", parse_mode=ParseMode.HTML)
 
     success_count = 0
     failed_students = []
 
     for student in students:
-        paid = extract_paid_amount(student.get("paid_funds", {}).get(fund_id, 0))
+        paid = get_paid_amount_for_fund(student, fund_id)
         remaining = target_amount - paid
 
         if remaining > 0:
             stu_uid = student.get("user_id") or student.get("tg_id")
-            roll_no = student.get("roll_no", "Unknown")
-            tg_uname = student.get("tg_username", "")
-            display_fail = f"{roll_no} (@{tg_uname})" if tg_uname else f"{roll_no} (No Username)"
+            roll_no = str(student.get("roll_no") or "Unknown")
+            tg_uname = student.get("tg_username") or ""
+            display_fail = (
+                f"{html.escape(roll_no)} (@{html.escape(str(tg_uname))})"
+                if tg_uname else f"{html.escape(roll_no)} (No Username)"
+            )
 
             if not stu_uid:
                 failed_students.append(display_fail)
@@ -229,20 +600,43 @@ async def remind_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             remind_text = (
                 f"🔔 <b>[{major.upper()}] FUND REMINDER</b>\n━━━━━━━━━━━━━━━━━━\n"
-                f"👤 အမည်: <b>{student.get('name')}</b>\n"
-                f"🏷️ ရန်ပုံငွေ: <b>{fund_name}</b>\n\n"
+                f"👤 အမည်: <b>{html.escape(str(student.get('name') or 'Unknown'))}</b>\n"
+                f"🏷️ ရန်ပုံငွေ: <b>{html.escape(str(fund_name))}</b>\n\n"
                 f"🎯 သတ်မှတ်ထားသော ပမာဏ: {target_amount:,} MMK\n"
                 f"📥 သွင်းပြီးထားသော ပမာဏ: {paid:,} MMK\n"
                 f"⚠️ <b>ထပ်မံသွင်းရန် လိုအပ်ငွေ: {remaining:,} MMK</b>\n━━━━━━━━━━━━━━━━━━\n"
                 f"<i>ကျေးဇူးပြု၍ သတ်မှတ်ရက်အတွင်း EC များထံအမြန်ဆုံး ပေးသွင်းပေးပါရန် မေတ္တာရပ်ခံအပ်ပါသည်။</i>"
             )
 
-            try:
-                await context.bot.send_message(chat_id=stu_uid, text=remind_text, parse_mode=ParseMode.HTML)
+            delivered = False
+            for attempt in range(3):
+                try:
+                    await context.bot.send_message(
+                        chat_id=stu_uid, text=remind_text, parse_mode=ParseMode.HTML
+                    )
+                    delivered = True
+                    break
+                except RetryAfter as exc:
+                    retry_after = getattr(exc, "retry_after", 1)
+                    if hasattr(retry_after, "total_seconds"):
+                        retry_delay = retry_after.total_seconds()
+                    else:
+                        retry_delay = float(retry_after)
+                    logger.warning(
+                        "Telegram rate limit while reminding user %s; retrying in %.2f seconds (attempt %s/3)",
+                        stu_uid, retry_delay, attempt + 1,
+                    )
+                    if attempt < 2:
+                        await asyncio.sleep(max(0.1, retry_delay) + 0.1)
+                except Exception as exc:
+                    logger.error("Failed to remind user %s: %s", stu_uid, exc)
+                    break
+
+            if delivered:
                 success_count += 1
+                # Keep a modest pacing delay between successful private messages.
                 await asyncio.sleep(0.5)
-            except Exception as e:
-                logger.error(f"Failed to remind user {stu_uid}: {e}")
+            else:
                 failed_students.append(display_fail)
 
     failed_count = len(failed_students)
@@ -292,9 +686,9 @@ def _build_student_export(sheets: dict[str, list[dict]]) -> io.BytesIO:
         for student in students:
             is_hostel = _hostel_truth(student.get("hostel"))
             row_values = [
-                (f"{extract_roll_number(student):02d}" if extract_roll_number(student) != 9999 and extract_roll_number(student) < 100 else (str(extract_roll_number(student)) if extract_roll_number(student) != 9999 else str(student.get("roll_no", "") or ""))),
-                str(student.get("name", "") or ""),
-                str(student.get("ph", student.get("phone", "")) or ""),
+                sanitize_spreadsheet_cell(f"{extract_roll_number(student):02d}" if extract_roll_number(student) != 9999 and extract_roll_number(student) < 100 else (str(extract_roll_number(student)) if extract_roll_number(student) != 9999 else str(student.get("roll_no", "") or ""))),
+                sanitize_spreadsheet_cell(str(student.get("name", "") or "")),
+                sanitize_spreadsheet_cell(str(student.get("ph", student.get("phone", "")) or "")),
                 is_hostel,
             ]
             ws.append(row_values)
@@ -402,11 +796,13 @@ async def export_fund_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     fund_id = context.args[0].lower()
     db = get_db(major=major)
+    if db is None:
+        return await update.message.reply_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
     m_filter = build_major_filter(major)
 
     fund = await db.funds.find_one({"$and": [build_fund_major_filter(major), {"fund_id": re.compile(f"^{re.escape(fund_id)}$", re.IGNORECASE)}]})
     if not fund:
-        return await update.message.reply_text(f"⚠️ <b>[{major.upper()}]</b> တွင် <code>{fund_id}</code> အမည်ဖြင့် ရန်ပုံငွေ မရှိပါ။", parse_mode=ParseMode.HTML)
+        return await update.message.reply_text(f"⚠️ <b>[{major.upper()}]</b> တွင် <code>{html.escape(fund_id)}</code> အမည်ဖြင့် ရန်ပုံငွေ မရှိပါ။", parse_mode=ParseMode.HTML)
 
     fund_name = fund.get("fund_name", fund_id)
     students = await db.student_info.find(m_filter).to_list(length=None)
@@ -416,7 +812,7 @@ async def export_fund_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     export_data, total_collected = [], 0
     for s in students:
         roll = s.get("roll_no", "➖")
-        paid_amount = extract_paid_amount(s.get("paid_funds", {}).get(fund_id, 0))
+        paid_amount = get_paid_amount_for_fund(s, fund_id)
         export_data.append({
             "roll": roll,
             "roll_num": extract_roll_number(roll),
@@ -432,7 +828,7 @@ async def export_fund_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_document(
         document=output,
         filename=f"{major.upper()}_{fund_name}_Report.xlsx",
-        caption=f"✅ <b>[{major.upper()}] {fund_name} အတွက် စာရင်းထုတ်ပြီးပါပြီ။</b>\n\n🔹 စုစုပေါင်း ရငွေ: <b>{total_collected:,} MMK</b>",
+        caption=f"✅ <b>[{major.upper()}] {html.escape(str(fund_name))} အတွက် စာရင်းထုတ်ပြီးပါပြီ။</b>\n\n🔹 စုစုပေါင်း ရငွေ: <b>{total_collected:,} MMK</b>",
         parse_mode=ParseMode.HTML
     )
 
@@ -473,7 +869,7 @@ async def _show_semester_history(target, major: str, edit: bool):
         fund_id = str(fund.get("fund_id") or "")
         fund_name = html.escape(str(fund.get("fund_name") or fund.get("title") or fund_id))
         amount = int(fund.get("target_amount") or 0)
-        collected = sum(extract_paid_amount((st.get("paid_funds") or {}).get(fund_id, 0)) for st in students)
+        collected = sum(get_paid_amount_for_fund(st, fund_id) for st in students)
         semester = html.escape(str(fund.get("semester") or fund.get("closed_semester") or "legacy"))
         status = html.escape(str(fund.get("status", "legacy")))
         lines.append(f"• <b>{fund_name}</b> — {semester} · {status}\n  Fund ID: <code>{html.escape(fund_id)}</code>\n  တစ်ဦးချင်း: {amount:,} MMK · စုစုပေါင်းရငွေ: {collected:,} MMK")

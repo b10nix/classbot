@@ -1,5 +1,5 @@
 import logging
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from telegram import Update
 from telegram.ext import ContextTypes
 from telegram.constants import ParseMode
@@ -7,6 +7,7 @@ from database.db import get_db
 from utils.helpers import schedule_delete
 
 logger = logging.getLogger(__name__)
+MM_TZ = timezone(timedelta(hours=6, minutes=30))
 
 # ================= ⏳ DAILY LIMIT SYSTEM =================
 async def get_daily_limit() -> int:
@@ -23,7 +24,7 @@ async def check_daily_limit(user_id: int) -> tuple[bool, int]:
     db = get_db()
     if db is None: return True, limit
 
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = datetime.now(MM_TZ).strftime("%Y-%m-%d")
     record = await db.daily_limits.find_one({"user_id": user_id, "date": today_str})
 
     if record and record.get("count", 0) >= limit:
@@ -34,7 +35,7 @@ async def increment_daily_limit(user_id: int):
     """User စာပို့ပြီးတိုင်း ယနေ့အကြိမ်အရေအတွက်ကို (၁) တိုးရန်[cite: 1]"""
     db = get_db()
     if db is None: return
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = datetime.now(MM_TZ).strftime("%Y-%m-%d")
     await db.daily_limits.update_one(
         {"user_id": user_id, "date": today_str},
         {"$inc": {"count": 1}},
@@ -64,7 +65,13 @@ async def check_user_cooldown(user_id: int) -> int:
     last_used = user_data.get("last_used")
     if not last_used: return 0
 
-    now = datetime.now()
+    now = datetime.now(timezone.utc)
+    # PyMongo commonly decodes BSON datetimes as naive UTC values. Treat those
+    # as UTC for backwards compatibility; normalise aware values as well.
+    if last_used.tzinfo is None:
+        last_used = last_used.replace(tzinfo=timezone.utc)
+    else:
+        last_used = last_used.astimezone(timezone.utc)
     passed_time = (now - last_used).total_seconds()
     required_time = limit_mins * 60
 
@@ -78,7 +85,7 @@ async def update_user_cooldown(user_id: int):
     if db is None: return
     await db.user_cooldowns.update_one(
         {"user_id": user_id},
-        {"$set": {"last_used": datetime.now()}},
+        {"$set": {"last_used": datetime.now(timezone.utc)}},
         upsert=True
     )
 

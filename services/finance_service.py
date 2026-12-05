@@ -6,6 +6,7 @@ import logging
 import uuid
 import hashlib
 import json
+import html
 from datetime import datetime, timezone, timedelta
 import openpyxl
 from openpyxl.styles import PatternFill, Font
@@ -20,7 +21,6 @@ from services.roll_number_service import (
     RollNumberError,
     CrossMajorAccessError,
     parse_roll_number,
-    normalize_roll_input,
     get_academic_setting,
     MAJOR_ALIASES,
 )
@@ -34,6 +34,22 @@ def extract_paid_amount(paid_data) -> int:
         return int(paid_data.get("amount", 0))
     elif isinstance(paid_data, (int, float)):
         return int(paid_data)
+    return 0
+
+
+def get_paid_amount_for_fund(student: dict, fund_id: str) -> int:
+    """Return a student's paid amount for a fund, matching fund_id case-insensitively."""
+    paid_funds = student.get("paid_funds")
+    if not isinstance(paid_funds, dict):
+        return 0
+    wanted = str(fund_id or "").strip().casefold()
+    if not wanted:
+        return 0
+    if wanted in paid_funds:
+        return extract_paid_amount(paid_funds[wanted])
+    for key, value in paid_funds.items():
+        if str(key).strip().casefold() == wanted:
+            return extract_paid_amount(value)
     return 0
 
 
@@ -146,16 +162,14 @@ def fund_is_current_semester(fund: dict, current_semester=None, current_year=Non
     return True
 
 
-async def get_funds_metadata(major: str = DEFAULT_MAJOR) -> tuple[list[dict], set[str], dict[str, str], dict[str, str]]:
-    """Return current-semester funds plus a set of non-current/closed IDs.
-
-    Historic fund names/owners are retained for historical reports, but default
-    dashboard calculations only count current-semester, active fund IDs.
-    """
+async def _load_funds_and_archived_metadata(
+    major: str = DEFAULT_MAJOR,
+) -> tuple[list[dict], set[str], dict[str, str], dict[str, str], set[str]]:
+    """Load current-semester funds, non-current IDs, owners, names, and explicitly archived IDs."""
     m = normalize_major(major) or DEFAULT_MAJOR
     db = get_db(major=m)
     if db is None:
-        return [], set(), {}, {}
+        return [], set(), {}, {}, set()
     fund_filter = build_fund_major_filter(m)
     query = {"$and": [fund_filter, {"type": {"$ne": "opening_balance"}}]}
     all_funds = await db.funds.find(query).to_list(length=None)
@@ -165,10 +179,11 @@ async def get_funds_metadata(major: str = DEFAULT_MAJOR) -> tuple[list[dict], se
     fund_owners: dict[str, str] = {}
     fund_name_map: dict[str, str] = {}
     sys_config = await db.sys_config.find_one({"type": "archived_funds"}) if m == "ceit" or is_major_database_enabled() else None
-    legacy_archived = {str(x).lower() for x in (sys_config or {}).get("funds", [])}
+    legacy_archived = {str(x).strip().lower() for x in (sys_config or {}).get("funds", []) if str(x).strip()}
+    archived_fund_ids = set(legacy_archived)
 
     for fund in all_funds:
-        fund_id = str(fund.get("fund_id") or "").lower()
+        fund_id = str(fund.get("fund_id") or "").strip().lower()
         if not fund_id:
             continue
         fund_name_map[fund_id] = fund.get("fund_name", fund.get("title", fund_id))
@@ -179,11 +194,23 @@ async def get_funds_metadata(major: str = DEFAULT_MAJOR) -> tuple[list[dict], se
         else:
             manager_key = "ec"  # monthly/assigned funds follow each student's allocation
         fund_owners[fund_id] = manager_key
+        if str(fund.get("status", "active")).strip().lower() == "archived":
+            archived_fund_ids.add(fund_id)
         if fund_id in legacy_archived or not fund_is_current_semester(fund, current_semester, current_year):
             inactive_or_historic_ids.add(fund_id)
         else:
             current_funds.append(fund)
-    return current_funds, inactive_or_historic_ids, fund_owners, fund_name_map
+    return current_funds, inactive_or_historic_ids, fund_owners, fund_name_map, archived_fund_ids
+
+
+async def get_funds_metadata(major: str = DEFAULT_MAJOR) -> tuple[list[dict], set[str], dict[str, str], dict[str, str]]:
+    """Return current-semester funds plus a set of non-current/closed IDs.
+
+    Historic fund names/owners are retained for historical reports, but default
+    dashboard calculations only count current-semester, active fund IDs.
+    """
+    current_funds, inactive_ids, fund_owners, fund_name_map, _ = await _load_funds_and_archived_metadata(major)
+    return current_funds, inactive_ids, fund_owners, fund_name_map
 
 
 # ================= 📊 UNIFIED EC DASHBOARD ENGINE (MAJOR-SCOPED) =================
@@ -208,8 +235,11 @@ async def compute_ec_dashboard(
         if nick != "ec":
             clean_identifiers.add(nick)
 
-    current_funds, archived_fund_ids, fund_owners, fund_name_map = await get_funds_metadata(m)
-    current_fund_ids = {str(f.get("fund_id") or "").lower() for f in current_funds}
+    current_funds, _inactive_or_historic_ids, fund_owners, fund_name_map, archived_fund_ids = (
+        await _load_funds_and_archived_metadata(m)
+    )
+    current_fund_ids = {str(f.get("fund_id") or "").strip().lower() for f in current_funds}
+
     all_students = await db.student_info.find(build_major_filter(m)).to_list(length=None)
 
     assigned_students_count = 0
@@ -244,11 +274,16 @@ async def compute_ec_dashboard(
                 or (fund_manager in clean_identifiers)
             )
 
-            # Old-semester and closed funds stay in student history but are hidden
-            # from current /me and /ecstat totals.
-            if is_target_money and clean_f_id in current_fund_ids:
+            if not is_target_money:
+                continue
+
+            # Current income and archived/deposited funds are kept separate so
+            # old funds cannot inflate the EC's current cash-in-hand balance.
+            if clean_f_id in current_fund_ids:
                 active_fund_totals[clean_f_id] = active_fund_totals.get(clean_f_id, 0) + amount
                 grand_total_collected += amount
+            elif clean_f_id in archived_fund_ids:
+                archived_fund_totals[clean_f_id] = archived_fund_totals.get(clean_f_id, 0) + amount
 
     id_or_queries = [{"username": {"$in": list(clean_identifiers)}}]
     if target_user_id:
@@ -300,41 +335,48 @@ async def compute_ec_dashboard(
 
 def format_ec_dashboard_message(title_name: str, data: dict, viewed_by_admin: bool = False) -> str:
     admin_tag = " (Viewed by Admin)" if viewed_by_admin else ""
-    major_tag = data.get("major", DEFAULT_MAJOR).upper()
-    fund_name_map = data["fund_name_map"]
+    major_tag = html.escape(str(data.get("major", DEFAULT_MAJOR)).upper())
+    safe_title = html.escape(str(title_name or "EC"))
+    fund_name_map = data.get("fund_name_map", {})
+    active_totals = data.get("active_fund_totals", {})
+    archived_totals = data.get("archived_fund_totals", {})
 
-    msg = f"📊 <b>[{major_tag}] EC DASHBOARD - @{title_name}{admin_tag}</b>\n"
+    msg = f"📊 <b>[{major_tag}] EC DASHBOARD - @{safe_title}{admin_tag}</b>\n"
     msg += "━━━━━━━━━━━━━━━━━━\n"
     msg += f"👥 တာဝန်ယူထားသော ကျောင်းသား: <b>{data['assigned_students_count']}</b> ဦး\n\n"
 
-    msg += "<b>[ 🎯 ရငွေစာရင်း (Income) ]</b>\n"
-    if data["active_fund_totals"]:
-        for f_id, f_amt in data["active_fund_totals"].items():
-            display_name = fund_name_map.get(f_id, f_id)
-            msg += f"• {display_name}: <b>{f_amt:,} MMK</b>\n"
+    msg += "🎯 <b>ရငွေစာရင်း (Income)</b>\n"
+    if active_totals:
+        for f_id, f_amt in sorted(active_totals.items(), key=lambda item: str(fund_name_map.get(item[0], item[0])).casefold()):
+            display_name = html.escape(str(fund_name_map.get(f_id, f_id)))
+            msg += f"• {display_name}: <b>{f_amt:,.0f} MMK</b>\n"
     else:
         msg += "<i>လက်ရှိ ကောက်ခံထားသော ငွေမရှိသေးပါ</i>\n"
 
-    if data["transferred_in"] > 0:
-        in_label = data.get("opening_note") or "အခြား EC များထံမှ လက်ခံရရှိငွေ"
-        msg += f"• {in_label}: <b>{data['transferred_in']:,} MMK</b>\n"
+    if data.get("transferred_in", 0) > 0:
+        in_label = html.escape(str(data.get("opening_note") or "အခြား EC များထံမှ လက်ခံရရှိငွေ"))
+        msg += f"• {in_label}: <b>{data['transferred_in']:,.0f} MMK</b>\n"
 
-    msg += f"📥 <b>စုစုပေါင်း ရငွေ: {data['total_income']:,} MMK</b>\n\n"
+    msg += f"📥 <b>စုစုပေါင်း ရငွေ: {data['total_income']:,.0f} MMK</b>\n\n"
 
-    msg += "<b>[ 💸 သုံးစွဲမှုနှင့် ထွက်ငွေ (Outflow) ]</b>\n"
-    msg += f"• သုံးစွဲပြီးငွေ (Spent): <b>{data['total_spent']:,} MMK</b>\n"
+    msg += "💸 <b>သုံးစွဲမှုနှင့် ထွက်ငွေ (Outflow)</b>\n"
+    msg += f"• သုံးစွဲပြီးငွေ: <b>{data['total_spent']:,.0f} MMK</b>\n"
 
-    if data["transferred_out"] > 0:
-        msg += f"• အခြား EC များသို့ လွှဲပြောင်းပေးငွေ: <b>{data['transferred_out']:,} MMK</b>\n"
+    if data.get("transferred_out", 0) > 0:
+        msg += f"• အခြား EC များသို့ လွှဲပြောင်းပေးငွေ: <b>{data['transferred_out']:,.0f} MMK</b>\n"
 
-    msg += f"📤 <b>စုစုပေါင်း ထွက်ငွေ: {data['total_outflow']:,} MMK</b>\n\n"
-    msg += f"💰 <b>လက်ထဲတွင် ကျန်ငွေ (Net Balance): {data['net_in_hand']:,} MMK</b>\n"
+    msg += f"📤 <b>စုစုပေါင်း ထွက်ငွေ: {data['total_outflow']:,.0f} MMK</b>\n\n"
+    msg += f"💰 <b>လက်ထဲတွင် ကျန်ငွေ (Net Balance): {data['net_in_hand']:,.0f} MMK</b>\n"
 
-    if data["archived_fund_totals"]:
-        msg += "\n📦 <b>[ ဆရာမထံ အပ်နှံပြီးသော ရန်ပုံငွေများ ]</b>\n"
-        for f_id, f_amt in data["archived_fund_totals"].items():
-            display_name = fund_name_map.get(f_id, f_id)
-            msg += f"• {display_name}: <b>{f_amt:,} MMK</b>\n"
+    msg += "\n📦 <b>ဆရာမထံ အပ်နှံပြီးသော ရန်ပုံငွေများ</b>\n"
+    if archived_totals:
+        for f_id, f_amt in sorted(archived_totals.items(), key=lambda item: str(fund_name_map.get(item[0], item[0])).casefold()):
+            display_name = html.escape(str(fund_name_map.get(f_id, f_id)))
+            msg += f"• {display_name}: <b>{f_amt:,.0f} MMK</b>\n"
+        deposited_total = sum(float(amount or 0) for amount in archived_totals.values())
+        msg += f"📊 <b>အပ်နှံပြီး စုစုပေါင်း: {deposited_total:,.0f} MMK</b>"
+    else:
+        msg += "<i>အပ်နှံပြီးသော ရန်ပုံငွေ မှတ်တမ်းမရှိသေးပါ</i>"
 
     return msg
 
@@ -510,7 +552,7 @@ async def record_student_payment(
             "status": "recorded",
             "major": student_major,
             "semester": fund_semester if fund_semester is not None else student.get("current_semester"),
-            "fund_id": {"$regex": f"^{re.escape(fund_id)}$", "$options": "i"},
+            "fund_id": fund_id,
             "student_ref": student["_id"],
             "internal_id": student.get("internal_id"),
             "roll_no": get_short_roll(student),
@@ -602,8 +644,8 @@ async def undo_student_payment(
                 return False, "⚠️ Payment ပမာဏ ပြောင်းလဲသွားပါတယ်။ /undo ကို ပြန်စပြီး စစ်ပါ။", None
         except (TypeError, ValueError):
             return False, "⚠️ Payment ပမာဏကို ပြန်စစ်လို့မရပါ။ /undo ကို ပြန်စပါ။", None
-    revert_amount = last_tx["amount"]
-    tx_date = last_tx["date"]
+    revert_amount = int(last_tx.get("amount") or 0)
+    tx_date = last_tx.get("date") or "Unknown date"
 
     collector_nick = last_tx.get("collector_nick")
     if not collector_nick:
@@ -724,7 +766,8 @@ async def compute_vault_summary(major: str = DEFAULT_MAJOR) -> dict:
     db = get_db(major=m)
     if db is None:
         return {"major": m.upper(), "semester_label": "Current", "carry_over_amount": 0,
-                "total_collected": 0, "total_spent": 0, "net_balance": 0}
+                "active_fund_totals": {}, "archived_fund_totals": {}, "archived_total": 0,
+                "fund_name_map": {}, "total_collected": 0, "total_spent": 0, "net_balance": 0}
     m_filter = build_major_filter(m)
     current_semester, current_year = await get_major_semester_context(m)
 
@@ -749,14 +792,28 @@ async def compute_vault_summary(major: str = DEFAULT_MAJOR) -> dict:
         if opening_fund:
             carry_over_amount = float(opening_fund.get("amount") or opening_fund.get("target_amount") or 0.0)
 
-    current_funds, _, _, _ = await get_funds_metadata(m)
-    current_ids = {str(f.get("fund_id") or "").lower() for f in current_funds}
+    current_funds, _, _, fund_name_map, archived_fund_ids = await _load_funds_and_archived_metadata(m)
+    current_ids = {str(f.get("fund_id") or "").strip().lower() for f in current_funds}
+
     students = await db.student_info.find(m_filter).to_list(length=None)
-    total_collected = 0.0
+    active_fund_totals: dict[str, float] = {}
+    archived_fund_totals: dict[str, float] = {}
     for student in students:
-        for fund_id, fund_data in (student.get("paid_funds") or {}).items():
-            if str(fund_id).lower() in current_ids:
-                total_collected += float(extract_paid_amount(fund_data))
+        paid_funds = student.get("paid_funds") or {}
+        if not isinstance(paid_funds, dict):
+            continue
+        for fund_id, fund_data in paid_funds.items():
+            clean_fund_id = str(fund_id).strip().lower()
+            amount = float(extract_paid_amount(fund_data))
+            if amount <= 0:
+                continue
+            if clean_fund_id in current_ids:
+                active_fund_totals[clean_fund_id] = active_fund_totals.get(clean_fund_id, 0.0) + amount
+            elif clean_fund_id in archived_fund_ids:
+                archived_fund_totals[clean_fund_id] = archived_fund_totals.get(clean_fund_id, 0.0) + amount
+
+    total_collected = sum(active_fund_totals.values())
+    archived_total = sum(archived_fund_totals.values())
 
     ec_ledgers = await db.ec_ledgers.find(m_filter).to_list(length=None)
     total_spent = sum(
@@ -767,9 +824,27 @@ async def compute_vault_summary(major: str = DEFAULT_MAJOR) -> dict:
     net_balance = (carry_over_amount + total_collected) - total_spent
     return {
         "major": m.upper(), "semester_label": semester_label,
-        "carry_over_amount": carry_over_amount, "total_collected": total_collected,
+        "carry_over_amount": carry_over_amount,
+        "active_fund_totals": active_fund_totals,
+        "archived_fund_totals": archived_fund_totals,
+        "archived_total": archived_total,
+        "fund_name_map": fund_name_map,
+        "total_collected": total_collected,
         "total_spent": total_spent, "net_balance": net_balance,
     }
+
+
+def sanitize_spreadsheet_cell(value):
+    """Neutralize spreadsheet formula triggers in text cells while preserving numeric types."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    text = str(value)
+    if not text:
+        return text
+    stripped = text.lstrip(" \t\r\n")
+    if text[0] in ("=", "+", "-", "@", "\t", "\r") or (stripped and stripped[0] in ("=", "+", "-", "@")):
+        return "'" + text
+    return text
 
 
 def build_excel_fund_report(fund_name: str, export_data: list[dict], total_collected: int) -> io.BytesIO:
@@ -787,9 +862,9 @@ def build_excel_fund_report(fund_name: str, export_data: list[dict], total_colle
     red_font = Font(color="9C0006")
 
     for row_idx, d in enumerate(export_data, start=2):
-        ws.cell(row=row_idx, column=1, value=d["roll"])
-        ws.cell(row=row_idx, column=2, value=d["name"])
-        status_cell = ws.cell(row=row_idx, column=3, value=d["status"])
+        ws.cell(row=row_idx, column=1, value=sanitize_spreadsheet_cell(d["roll"]))
+        ws.cell(row=row_idx, column=2, value=sanitize_spreadsheet_cell(d["name"]))
+        status_cell = ws.cell(row=row_idx, column=3, value=sanitize_spreadsheet_cell(d["status"]))
 
         if d["status"] == "Paid":
             status_cell.fill, status_cell.font = green_fill, green_font
@@ -806,3 +881,554 @@ def build_excel_fund_report(fund_name: str, export_data: list[dict], total_colle
     wb.save(output)
     output.seek(0)
     return output
+
+
+# ================= 🔒 CONCURRENCY-SAFE EC SPEND & ALLOCATION =================
+def _ec_ledger_identity_filter(major: str, user_id: int, username: str) -> dict:
+    """Build the major-scoped filter matching an EC's ledger document."""
+    or_clauses: list[dict] = [{"ec_id": user_id}, {"user_id": user_id}]
+    clean_uname = (username or "").strip().lower().lstrip("@")
+    if clean_uname:
+        or_clauses.append({"username": clean_uname})
+    return {"$and": [build_major_filter(major), {"$or": or_clauses}]}
+
+
+def _build_ledger_cas_filter(ledger: dict) -> dict:
+    """Build a compare-and-set filter covering all balance-affecting ledger counters."""
+    and_clauses: list[dict] = [{"_id": ledger["_id"]}]
+    for field in ("total_spent", "transferred_out", "transferred_in"):
+        if field in ledger and ledger[field] is not None:
+            and_clauses.append({field: ledger[field]})
+        else:
+            and_clauses.append(
+                {"$or": [{field: {"$exists": False}}, {field: 0}, {field: None}]}
+            )
+    return {"$and": and_clauses}
+
+
+def _mm_now_iso() -> str:
+    return datetime.now(timezone(timedelta(hours=6, minutes=30))).isoformat()
+
+
+def _is_transaction_unsupported_error(exc: Exception) -> bool:
+    """Return True when MongoDB rejects multi-document transactions (e.g. standalone server)."""
+    code = getattr(exc, "code", None)
+    if code in {20, 263, 303}:
+        return True
+    msg = str(exc).lower()
+    return any(
+        needle in msg
+        for needle in (
+            "transaction numbers are only allowed on a replica set",
+            "transactions are not supported",
+            "does not support transactions",
+            "not implemented",
+        )
+    )
+
+
+async def _ensure_ec_ledger(db, major: str, user_id: int, username: str, session=None) -> dict | None:
+    """Fetch the EC's ledger document, creating a zeroed one if none exists yet."""
+    ledger_filter = _ec_ledger_identity_filter(major, user_id, username)
+    find_kwargs = {"session": session} if session is not None else {}
+    ledger = await db.ec_ledgers.find_one(ledger_filter, **find_kwargs)
+    if ledger is not None:
+        return ledger
+    clean_uname = (username or "").strip().lower().lstrip("@")
+    await db.ec_ledgers.update_one(
+        ledger_filter,
+        {
+            "$setOnInsert": {
+                "major": major,
+                "ec_id": user_id,
+                "user_id": user_id,
+                "username": clean_uname,
+                "total_spent": 0,
+                "transferred_in": 0,
+                "transferred_out": 0,
+                "expenses": [],
+                "applied_transfer_ids": [],
+            }
+        },
+        upsert=True,
+        **find_kwargs,
+    )
+    return await db.ec_ledgers.find_one(ledger_filter, **find_kwargs)
+
+
+async def _credit_receiver_idempotent(
+    db,
+    *,
+    major: str,
+    receiver_id: int,
+    receiver_username: str,
+    amount: int,
+    transfer_id: str,
+    session=None,
+) -> None:
+    """Credit a receiver ledger at most once for a given transfer_id."""
+    receiver_ledger = await _ensure_ec_ledger(
+        db, major, receiver_id, receiver_username, session=session
+    )
+    if receiver_ledger is None:
+        raise RuntimeError(f"Could not create or load receiver ledger for {receiver_id}")
+    update_kwargs = {"session": session} if session is not None else {}
+    await db.ec_ledgers.update_one(
+        {
+            "_id": receiver_ledger["_id"],
+            "applied_transfer_ids": {"$ne": transfer_id},
+        },
+        {
+            "$set": {"major": major, "ec_id": receiver_id, "user_id": receiver_id},
+            "$inc": {"transferred_in": amount},
+            "$addToSet": {"applied_transfer_ids": transfer_id},
+        },
+        **update_kwargs,
+    )
+
+
+async def record_ec_spend(
+    *,
+    major: str,
+    user_id: int,
+    username: str,
+    amount: int,
+    reason: str,
+    expense_date: str,
+    idempotency_key: str | None = None,
+    max_retries: int = 3,
+) -> tuple[bool, str, dict | None]:
+    """Atomically validate EC balance and record an expense using compare-and-set."""
+    m = normalize_major(major) or DEFAULT_MAJOR
+    if amount <= 0:
+        return False, "⚠️ သုံးစွဲငွေပမာဏသည် 0 ထက်ကြီးရပါမည်။", None
+
+    db = get_db(major=m)
+    if db is None:
+        return False, "❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။", None
+
+    clean_uname = (username or "").strip().lower().lstrip("@")
+    if idempotency_key:
+        existing_ledger = await db.ec_ledgers.find_one({
+            "$and": [
+                _ec_ledger_identity_filter(m, user_id, clean_uname),
+                {"expenses.idempotency_key": idempotency_key},
+            ]
+        })
+        if existing_ledger is not None:
+            dash_data = await compute_ec_dashboard(user_id, [clean_uname] if clean_uname else [], major=m)
+            return True, "Success", {
+                "major": m,
+                "amount": amount,
+                "remaining": int(dash_data["net_in_hand"]),
+                "new_total_spent": int(dash_data["total_spent"]),
+                "deduplicated": True,
+            }
+
+    spend_id = uuid.uuid4().hex
+    expense_entry = {
+        "spend_id": spend_id,
+        "amount": amount,
+        "reason": reason,
+        "date": expense_date,
+    }
+    if idempotency_key:
+        expense_entry["idempotency_key"] = idempotency_key
+
+    for _ in range(max_retries):
+        dash_data = await compute_ec_dashboard(user_id, [clean_uname] if clean_uname else [], major=m)
+        current_balance = int(dash_data["net_in_hand"])
+        if amount > current_balance:
+            return (
+                False,
+                f"❌ <b>[{m.upper()}] ငွေမလုံလောက်ပါ။</b>\n\n"
+                f"💰 လက်ရှိသုံးစွဲနိုင်သော လက်ကျန်ငွေ: <b>{current_balance:,} MMK</b>\n"
+                f"💸 သုံးစွဲလိုသော ပမာဏ: <b>{amount:,} MMK</b>",
+                None,
+            )
+
+        ledger = await _ensure_ec_ledger(db, m, user_id, clean_uname)
+        if ledger is None:
+            return False, "❌ EC Ledger ကို ဖတ်မရပါ။", None
+
+        cas_filter = _build_ledger_cas_filter(ledger)
+        res = await db.ec_ledgers.update_one(
+            cas_filter,
+            {
+                "$set": {
+                    "major": m,
+                    "ec_id": user_id,
+                    "username": clean_uname,
+                },
+                "$inc": {"total_spent": amount},
+                "$push": {"expenses": expense_entry},
+            },
+        )
+        if getattr(res, "modified_count", 0) == 1:
+            # Re-verify against student_info / funds to catch concurrent undo or fund edits.
+            post_dash = await compute_ec_dashboard(user_id, [clean_uname] if clean_uname else [], major=m)
+            post_balance = int(post_dash["net_in_hand"])
+            if post_balance < 0:
+                await db.ec_ledgers.update_one(
+                    {"_id": ledger["_id"]},
+                    {
+                        "$inc": {"total_spent": -amount},
+                        "$pull": {"expenses": {"spend_id": spend_id}},
+                    },
+                )
+                available = post_balance + amount
+                return (
+                    False,
+                    f"❌ <b>[{m.upper()}] ငွေမလုံလောက်ပါ။</b>\n\n"
+                    f"💰 လက်ရှိသုံးစွဲနိုင်သော လက်ကျန်ငွေ: <b>{available:,} MMK</b>\n"
+                    f"💸 သုံးစွဲလိုသော ပမာဏ: <b>{amount:,} MMK</b>",
+                    None,
+                )
+            return True, "Success", {
+                "major": m,
+                "amount": amount,
+                "remaining": post_balance,
+                "new_total_spent": int(post_dash["total_spent"]),
+            }
+
+    return False, "⚠️ တစ်ပြိုင်နက်တည်း ငွေစာရင်းပြောင်းလဲမှု ရှိနေပါသည်။ ခဏစောင့်ပြီး ပြန်စမ်းပါ။", None
+
+
+async def _transfer_via_session(
+    db,
+    *,
+    major: str,
+    sender_id: int,
+    clean_sender: str,
+    receiver_id: int,
+    clean_receiver: str,
+    amount: int,
+    transfer_date: str,
+    transfer_id: str,
+    idempotency_key: str | None,
+) -> tuple[bool, str, dict | None] | None:
+    """Attempt multi-document MongoDB transaction; return None if transactions are unsupported."""
+    client = getattr(db, "client", None)
+    if client is None or not hasattr(client, "start_session"):
+        return None
+
+    try:
+        async with await client.start_session() as session:
+            async with session.start_transaction():
+                if idempotency_key:
+                    existing = await db.transfers.find_one(
+                        {"idempotency_key": idempotency_key, "status": "completed"},
+                        session=session,
+                    )
+                    if existing is not None:
+                        return True, "Success", {
+                            "major": major,
+                            "amount": int(existing.get("amount", amount)),
+                            "remaining": int(existing.get("sender_remaining", 0)),
+                            "transfer_id": existing.get("transfer_id"),
+                            "deduplicated": True,
+                        }
+
+                dash_data = await compute_ec_dashboard(
+                    sender_id, [clean_sender] if clean_sender else [], major=major
+                )
+                current_balance = int(dash_data["net_in_hand"])
+                if amount > current_balance:
+                    return (
+                        False,
+                        f"❌ <b>[{major.upper()}] ငွေမလုံလောက်ပါ။</b>\n\n"
+                        f"💰 လက်ရှိလွှဲပြောင်းနိုင်သော လက်ကျန်ငွေ: <b>{current_balance:,} MMK</b>\n"
+                        f"💸 လွှဲပြောင်းလိုသော ပမာဏ: <b>{amount:,} MMK</b>",
+                        None,
+                    )
+
+                sender_ledger = await _ensure_ec_ledger(db, major, sender_id, clean_sender, session=session)
+                if sender_ledger is None:
+                    return False, "❌ Sender EC Ledger ကို ဖတ်မရပါ။", None
+
+                res = await db.ec_ledgers.update_one(
+                    _build_ledger_cas_filter(sender_ledger),
+                    {
+                        "$set": {"major": major, "ec_id": sender_id, "user_id": sender_id},
+                        "$inc": {"transferred_out": amount},
+                    },
+                    session=session,
+                )
+                if getattr(res, "modified_count", 0) != 1:
+                    raise RuntimeError("Sender ledger CAS conflict inside transaction")
+
+                await _credit_receiver_idempotent(
+                    db,
+                    major=major,
+                    receiver_id=receiver_id,
+                    receiver_username=clean_receiver,
+                    amount=amount,
+                    transfer_id=transfer_id,
+                    session=session,
+                )
+                now_iso = _mm_now_iso()
+                remaining_balance = current_balance - amount
+                await db.transfers.insert_one(
+                    {
+                        "transfer_id": transfer_id,
+                        "idempotency_key": idempotency_key,
+                        "major": major,
+                        "from_id": sender_id,
+                        "from_username": clean_sender,
+                        "to_id": receiver_id,
+                        "to_username": clean_receiver,
+                        "amount": amount,
+                        "date": transfer_date,
+                        "status": "completed",
+                        "sender_ledger_id": sender_ledger["_id"],
+                        "sender_remaining": remaining_balance,
+                        "created_at": now_iso,
+                        "updated_at": now_iso,
+                        "completed_at": now_iso,
+                    },
+                    session=session,
+                )
+                return True, "Success", {
+                    "major": major,
+                    "amount": amount,
+                    "remaining": remaining_balance,
+                    "transfer_id": transfer_id,
+                }
+    except Exception as exc:
+        if _is_transaction_unsupported_error(exc):
+            logger.info("MongoDB transactions unsupported; using durable transfer journal fallback.")
+            return None
+        logger.exception("MongoDB transaction transfer failed (major=%s sender=%s)", major, sender_id)
+        return False, "❌ ငွေလွှဲပြောင်းမှု မအောင်မြင်ပါ။ မူလလက်ကျန်ငွေကို ပြန်လည်ထိန်းသိမ်းထားပါသည်။", None
+
+
+async def transfer_ec_allocation(
+    *,
+    major: str,
+    sender_id: int,
+    sender_username: str,
+    receiver_id: int,
+    receiver_username: str,
+    amount: int,
+    transfer_date: str,
+    idempotency_key: str | None = None,
+    max_retries: int = 3,
+) -> tuple[bool, str, dict | None]:
+    """Atomically validate sender balance and transfer funds between two ECs."""
+    m = normalize_major(major) or DEFAULT_MAJOR
+    if amount <= 0:
+        return False, "⚠️ လွှဲပြောင်းငွေပမာဏသည် 0 ထက်ကြီးရပါမည်။", None
+    if int(sender_id) == int(receiver_id):
+        return False, "⚠️ မိမိကိုယ်တိုင်ထံသို့ ငွေလွှဲပြောင်း၍ မရပါ။", None
+
+    db = get_db(major=m)
+    if db is None:
+        return False, "❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။", None
+
+    clean_sender = (sender_username or "").strip().lower().lstrip("@")
+    clean_receiver = (receiver_username or "").strip().lower().lstrip("@")
+
+    if idempotency_key:
+        existing = await db.transfers.find_one({"idempotency_key": idempotency_key, "status": "completed"})
+        if existing is not None:
+            return True, "Success", {
+                "major": m,
+                "amount": int(existing.get("amount", amount)),
+                "remaining": int(existing.get("sender_remaining", 0)),
+                "transfer_id": existing.get("transfer_id"),
+                "deduplicated": True,
+            }
+
+    transfer_id = uuid.uuid4().hex
+    tx_result = await _transfer_via_session(
+        db,
+        major=m,
+        sender_id=sender_id,
+        clean_sender=clean_sender,
+        receiver_id=receiver_id,
+        clean_receiver=clean_receiver,
+        amount=amount,
+        transfer_date=transfer_date,
+        transfer_id=transfer_id,
+        idempotency_key=idempotency_key,
+    )
+    if tx_result is not None:
+        return tx_result
+
+    # Standalone MongoDB / mock fallback: write a durable transfer journal before mutating ledgers.
+    now_iso = _mm_now_iso()
+    await db.transfers.insert_one({
+        "transfer_id": transfer_id,
+        "idempotency_key": idempotency_key,
+        "major": m,
+        "from_id": sender_id,
+        "from_username": clean_sender,
+        "to_id": receiver_id,
+        "to_username": clean_receiver,
+        "amount": amount,
+        "date": transfer_date,
+        "status": "pending",
+        "created_at": now_iso,
+        "updated_at": now_iso,
+    })
+
+    debited_ledger_id = None
+    remaining_balance = 0
+    for _ in range(max_retries):
+        dash_data = await compute_ec_dashboard(sender_id, [clean_sender] if clean_sender else [], major=m)
+        current_balance = int(dash_data["net_in_hand"])
+        if amount > current_balance:
+            await db.transfers.update_one(
+                {"transfer_id": transfer_id},
+                {"$set": {"status": "cancelled", "updated_at": _mm_now_iso()}},
+            )
+            return (
+                False,
+                f"❌ <b>[{m.upper()}] ငွေမလုံလောက်ပါ။</b>\n\n"
+                f"💰 လက်ရှိလွှဲပြောင်းနိုင်သော လက်ကျန်ငွေ: <b>{current_balance:,} MMK</b>\n"
+                f"💸 လွှဲပြောင်းလိုသော ပမာဏ: <b>{amount:,} MMK</b>",
+                None,
+            )
+
+        ledger = await _ensure_ec_ledger(db, m, sender_id, clean_sender)
+        if ledger is None:
+            await db.transfers.update_one(
+                {"transfer_id": transfer_id},
+                {"$set": {"status": "cancelled", "updated_at": _mm_now_iso()}},
+            )
+            return False, "❌ Sender EC Ledger ကို ဖတ်မရပါ။", None
+
+        res = await db.ec_ledgers.update_one(
+            _build_ledger_cas_filter(ledger),
+            {
+                "$set": {"major": m, "ec_id": sender_id, "user_id": sender_id},
+                "$inc": {"transferred_out": amount},
+            },
+        )
+        if getattr(res, "modified_count", 0) == 1:
+            post_dash = await compute_ec_dashboard(sender_id, [clean_sender] if clean_sender else [], major=m)
+            post_balance = int(post_dash["net_in_hand"])
+            if post_balance < 0:
+                await db.ec_ledgers.update_one(
+                    {"_id": ledger["_id"]},
+                    {"$inc": {"transferred_out": -amount}},
+                )
+                await db.transfers.update_one(
+                    {"transfer_id": transfer_id},
+                    {"$set": {"status": "rolled_back", "updated_at": _mm_now_iso()}},
+                )
+                available = post_balance + amount
+                return (
+                    False,
+                    f"❌ <b>[{m.upper()}] ငွေမလုံလောက်ပါ။</b>\n\n"
+                    f"💰 လက်ရှိလွှဲပြောင်းနိုင်သော လက်ကျန်ငွေ: <b>{available:,} MMK</b>\n"
+                    f"💸 လွှဲပြောင်းလိုသော ပမာဏ: <b>{amount:,} MMK</b>",
+                    None,
+                )
+            debited_ledger_id = ledger["_id"]
+            remaining_balance = post_balance
+            break
+
+    if debited_ledger_id is None:
+        await db.transfers.update_one(
+            {"transfer_id": transfer_id},
+            {"$set": {"status": "cancelled", "updated_at": _mm_now_iso()}},
+        )
+        return False, "⚠️ တစ်ပြိုင်နက်တည်း ငွေစာရင်းပြောင်းလဲမှု ရှိနေပါသည်။ ခဏစောင့်ပြီး ပြန်စမ်းပါ။", None
+
+    await db.transfers.update_one(
+        {"transfer_id": transfer_id},
+        {
+            "$set": {
+                "status": "debited",
+                "sender_ledger_id": debited_ledger_id,
+                "sender_remaining": remaining_balance,
+                "updated_at": _mm_now_iso(),
+            }
+        },
+    )
+
+    try:
+        await _credit_receiver_idempotent(
+            db,
+            major=m,
+            receiver_id=receiver_id,
+            receiver_username=clean_receiver,
+            amount=amount,
+            transfer_id=transfer_id,
+        )
+        done_iso = _mm_now_iso()
+        await db.transfers.update_one(
+            {"transfer_id": transfer_id},
+            {"$set": {"status": "completed", "completed_at": done_iso, "updated_at": done_iso}},
+        )
+    except Exception:
+        logger.exception("Transfer credit failed; rolling back sender debit (major=%s sender=%s)", m, sender_id)
+        try:
+            await db.ec_ledgers.update_one(
+                {"_id": debited_ledger_id},
+                {"$inc": {"transferred_out": -amount}},
+            )
+            await db.transfers.update_one(
+                {"transfer_id": transfer_id},
+                {"$set": {"status": "rolled_back", "updated_at": _mm_now_iso()}},
+            )
+        except Exception:
+            logger.critical("CRITICAL: Failed to roll back sender debit on ledger %s", debited_ledger_id)
+            try:
+                await db.transfers.update_one(
+                    {"transfer_id": transfer_id},
+                    {"$set": {"status": "failed_needs_recovery", "updated_at": _mm_now_iso()}},
+                )
+            except Exception:
+                pass
+        return False, "❌ ငွေလွှဲပြောင်းမှု မအောင်မြင်ပါ။ မူလလက်ကျန်ငွေကို ပြန်လည်ထိန်းသိမ်းထားပါသည်။", None
+
+    return True, "Success", {
+        "major": m,
+        "amount": amount,
+        "remaining": remaining_balance,
+        "transfer_id": transfer_id,
+    }
+
+
+async def recover_pending_transfers(major: str | None = None) -> dict[str, int]:
+    """Complete interrupted standalone transfers that already debited the sender."""
+    m = normalize_major(major) if major else None
+    db = get_db(major=m) if m else get_db()
+    if db is None:
+        return {"checked": 0, "recovered": 0, "failed": 0}
+
+    query: dict = {"status": "debited"}
+    if m:
+        query = {"$and": [build_major_filter(m), {"status": "debited"}]}
+
+    pending = await db.transfers.find(query).to_list(length=None)
+    recovered = 0
+    failed = 0
+    for tx in pending:
+        tx_id = tx.get("transfer_id")
+        tx_major = normalize_major(tx.get("major")) or m or DEFAULT_MAJOR
+        if not tx_id:
+            failed += 1
+            continue
+        try:
+            await _credit_receiver_idempotent(
+                db,
+                major=tx_major,
+                receiver_id=int(tx["to_id"]),
+                receiver_username=str(tx.get("to_username") or ""),
+                amount=int(tx["amount"]),
+                transfer_id=str(tx_id),
+            )
+            done_iso = _mm_now_iso()
+            await db.transfers.update_one(
+                {"transfer_id": tx_id, "status": "debited"},
+                {"$set": {"status": "completed", "recovered": True, "completed_at": done_iso, "updated_at": done_iso}},
+            )
+            recovered += 1
+        except Exception:
+            logger.exception("Failed to recover pending transfer %s", tx_id)
+            failed += 1
+
+    return {"checked": len(pending), "recovered": recovered, "failed": failed}

@@ -4,7 +4,7 @@ from datetime import timedelta
 
 from telegram import Update
 from telegram.ext import (
-    CommandHandler, CallbackQueryHandler, ConversationHandler,
+    CommandHandler, CallbackQueryHandler, ConversationHandler, 
     MessageHandler, filters, InlineQueryHandler, TypeHandler
 )
 
@@ -20,6 +20,11 @@ from handlers.core.custom_cmds import add_custom_cmd, del_custom_cmd, handle_cus
 from handlers.tools.weather import weather_cmd
 from handlers.student.student_data import inline_search, add_dummy_data
 from handlers.student.roll_change import force_roll_cmd
+from handlers.student.roll_request import (
+    roll_start, roll_receive_new_number, roll_confirm_callback, roll_cancel,
+    roll_approval_callback, roll_window_cmd, roll_status_cmd, roll_finalize_cmd,
+    roll_request_cleanup_job, ROLL_INPUT, ROLL_CONFIRM,
+)
 
 # 📌 Fund & Reports Imports
 from handlers.finance.fund_admin import (
@@ -28,9 +33,19 @@ from handlers.finance.fund_admin import (
     funds_cmd, fund_manage_callback
 )
 from handlers.finance.reports import (
-    list_cmd, vault_cmd, hostel_cmd,
+    list_cmd, list_receive_total, list_cancel_cmd, LIST_TOTAL_STUDENTS,
+    vault_cmd, hostel_cmd,
     export_cmd, export_callback,
     semhistory_cmd, semhistory_callback
+)
+from handlers.finance.collections import (
+    build_collect_conversation,
+    build_collection_input_conversation,
+    collect_deeplink_start,
+    collection_cmd,
+    setchannel_cmd,
+    collection_user_callback,
+    collection_callback,
 )
 
 # 📌 User Registration Imports
@@ -116,15 +131,25 @@ from handlers.social import (
     c1_start, c1_receive_msg, c1_receive_name, c1_action,
     post_start, post_receive, post_action, post999_cmd, admin_approval_action,
     nickname_start, nickname_receive, nickname_action, reset_nickname_quota_cmd,
-    reply_start, reply_receive
+    reply_start, reply_receive,
+    reaction_button_callback, add_reaction_cmd, whois_cmd,
+    weekly_preview_cmd, rig_trending_cmd, fake_reply_cmd, creator_undo_cmd,
+    setup_reaction_jobs,
 )
 
 
 def register_all_handlers(app):
     """Register all handlers, conversations, callbacks, and error handler to the application."""
-
+    
     # 🛡️ Global Error Handler
     app.add_error_handler(global_error_handler)
+    if app.job_queue is not None and not app.job_queue.get_jobs_by_name("roll_request_cleanup"):
+        app.job_queue.run_repeating(
+            roll_request_cleanup_job,
+            interval=60,
+            first=30,
+            name="roll_request_cleanup",
+        )
 
     # Keep usernames fresh whenever a Telegram user sends a message, presses a
     # callback button, uses inline search, or otherwise interacts with the bot.
@@ -135,6 +160,10 @@ def register_all_handlers(app):
     app.add_handler(MessageHandler(filters.Entity("custom_emoji"), get_custom_emoji))
 
     # ================= CONVERSATION HANDLERS =================
+    # Opt-in Collection Wizard & Dashboard Edit/Quick-Pay Conversations
+    app.add_handler(build_collect_conversation())
+    app.add_handler(build_collection_input_conversation())
+
     t_conv = ConversationHandler(
         entry_points=[
             CommandHandler('addtask', add_task_start),
@@ -194,7 +223,7 @@ def register_all_handlers(app):
     app.add_handler(post_conv)
 
     reply_conv = ConversationHandler(
-        entry_points=[CommandHandler('start', reply_start, filters.Regex(r'reply_'))],
+        entry_points=[CommandHandler('start', reply_start, filters.Regex(r'reply_'))], 
         states={
             1: [MessageHandler(filters.TEXT & ~filters.COMMAND, reply_receive)],
         },
@@ -205,6 +234,11 @@ def register_all_handlers(app):
     )
     app.add_handler(reply_conv)
 
+    # 📌 Opt-in Collection Deep-Link (/start col_<id>) — must be registered before plain /start
+    app.add_handler(
+        CommandHandler('start', collect_deeplink_start, filters=filters.Regex(r'^/start(?:@\S+)?\s+col_'))
+    )
+    
     approver_conv = ConversationHandler(
         entry_points=[CallbackQueryHandler(approvers_callback, pattern="^(addapp_|delapp_|cancel_app)")],
         states={
@@ -213,12 +247,12 @@ def register_all_handlers(app):
         fallbacks=[CommandHandler("cancel", cancel_conv)]
     )
     app.add_handler(approver_conv)
-
+    
     nickname_conv = ConversationHandler(
         entry_points=[CommandHandler('nickname', nickname_start)],
         states={
             1: [MessageHandler(filters.TEXT & ~filters.COMMAND, nickname_receive)],
-            2: [CallbackQueryHandler(nickname_action, pattern='^savenick_')]
+            2: [CallbackQueryHandler(nickname_action, pattern='^savenick_')] 
         },
         fallbacks=[
             CommandHandler('cancel', cancel_conv),
@@ -226,6 +260,22 @@ def register_all_handlers(app):
         ]
     )
     app.add_handler(nickname_conv)
+
+    # /list asks for the official student count once per semester/year.
+    # Numeric replies are handled here instead of being ignored by a plain CommandHandler.
+    list_conv = ConversationHandler(
+        entry_points=[CommandHandler("list", list_cmd)],
+        states={
+            LIST_TOTAL_STUDENTS: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, list_receive_total)
+            ]
+        },
+        fallbacks=[CommandHandler("cancel", list_cancel_cmd)],
+        allow_reentry=True,
+        name="major_student_count",
+        persistent=False,
+    )
+    app.add_handler(list_conv)
 
     user_register_conv = ConversationHandler(
         entry_points=[CommandHandler("register", user_register_start)],
@@ -263,6 +313,18 @@ def register_all_handlers(app):
     )
     app.add_handler(roll_conv)
 
+    student_roll_conv = ConversationHandler(
+        entry_points=[CommandHandler("roll", roll_start)],
+        states={
+            ROLL_INPUT: [MessageHandler(filters.TEXT & ~filters.COMMAND, roll_receive_new_number)],
+            ROLL_CONFIRM: [CallbackQueryHandler(roll_confirm_callback, pattern=r"^rollconfirm:(yes|no)$")],
+        },
+        fallbacks=[CommandHandler("cancel", roll_cancel)],
+        name="student_roll_change",
+        persistent=False,
+    )
+    app.add_handler(student_roll_conv)
+
     skip_conv = ConversationHandler(
         entry_points=[CommandHandler('skip', skip_start)],
         states={
@@ -291,6 +353,12 @@ def register_all_handlers(app):
     app.add_handler(CommandHandler('start', start))
     app.add_handler(CallbackQueryHandler(menu_handler, pattern="^(menu_|back_to_main)"))
 
+    # 📌 Opt-in Collection Dashboard & User Callbacks
+    app.add_handler(CommandHandler("collection", collection_cmd))
+    app.add_handler(CommandHandler("setchannel", setchannel_cmd))
+    app.add_handler(CallbackQueryHandler(collection_user_callback, pattern=r"^colu:"))
+    app.add_handler(CallbackQueryHandler(collection_callback, pattern=r"^colm:"))
+
     # 📌 Multi-Major & Dynamic Semester Management
     app.add_handler(CommandHandler("setmajor", setmajor_cmd))
     app.add_handler(CommandHandler("setsemester", setsemester_cmd))
@@ -298,6 +366,10 @@ def register_all_handlers(app):
     app.add_handler(CommandHandler("setgroupmajor", setgroupmajor_cmd))
     app.add_handler(CommandHandler("reconcilerolls", reconcilerolls_cmd))
     app.add_handler(CommandHandler("forceroll", force_roll_cmd))
+    app.add_handler(CommandHandler("rollwindow", roll_window_cmd))
+    app.add_handler(CommandHandler("rollstatus", roll_status_cmd))
+    app.add_handler(CommandHandler("rollfinalize", roll_finalize_cmd))
+    app.add_handler(CallbackQueryHandler(roll_approval_callback, pattern=r"^rolla:"))
     app.add_handler(CommandHandler("addec", addec_cmd))
     app.add_handler(CommandHandler("delec", delec_cmd))
     app.add_handler(CommandHandler("eclist", eclist_cmd))
@@ -312,14 +384,14 @@ def register_all_handlers(app):
     app.add_handler(CommandHandler('status', show_status))
     app.add_handler(CommandHandler('wifi', show_wifi))
     app.add_handler(CallbackQueryHandler(paginate_wifi, pattern="^wifi_page_"))
-
+    
     app.add_handler(CommandHandler('addwifi', add_wifi))
     app.add_handler(CommandHandler('delwifi', del_wifi))
     app.add_handler(CommandHandler('addegg', add_egg))
     app.add_handler(CommandHandler('delegg', del_egg))
     app.add_handler(CommandHandler("post999", post999_cmd))
     app.add_handler(CommandHandler("resetnick", reset_nickname_quota_cmd))
-
+    
     app.add_handler(CommandHandler('attendance', start_attendance_cmd))
     app.add_handler(CommandHandler('dates', view_dates_cmd))
     app.add_handler(CallbackQueryHandler(close_attendance_action, pattern="^att_close_"))
@@ -345,7 +417,7 @@ def register_all_handlers(app):
     app.add_handler(CommandHandler("autott_off", autott_off_cmd))
     app.add_handler(CommandHandler("autott_on", autott_on_cmd))
     app.add_handler(CommandHandler("autott_status", autott_status_cmd))
-
+    
     app.add_handler(CommandHandler('weather', weather_cmd))
     app.add_handler(CommandHandler('tasks', show_tasks))
     app.add_handler(CommandHandler('tutorials', show_tasks))
@@ -372,19 +444,18 @@ def register_all_handlers(app):
     app.add_handler(CommandHandler("ecstat", ecstat_cmd))
     app.add_handler(CallbackQueryHandler(ecstat_callback, pattern=r'^ecstat:'))
     app.add_handler(CommandHandler("export_finance", export_finance_report))
-
+    
     app.add_handler(CommandHandler("assign_ec", assign_ec_cmd))
     app.add_handler(CommandHandler("archive_fund", archive_fund_cmd))
     app.add_handler(CommandHandler("unarchive_fund", unarchive_fund_cmd))
     app.add_handler(CommandHandler("fundstat", fundstat_cmd))
-
+    
     app.add_handler(CommandHandler("spend", spend_cmd))
     app.add_handler(CommandHandler("me", ec_me))
     app.add_handler(CommandHandler("nuke", nuke_funds_cmd))
     app.add_handler(CallbackQueryHandler(nuke_approval_callback, pattern=r"^nuke:"))
     app.add_handler(CallbackQueryHandler(fund_selection_callback, pattern=r"^finpick:"))
 
-    app.add_handler(CommandHandler('list', list_cmd))
     app.add_handler(CommandHandler('report', report_cmd))
     app.add_handler(CommandHandler('vault', vault_cmd))
     app.add_handler(CommandHandler('hostel', hostel_cmd))
@@ -397,7 +468,14 @@ def register_all_handlers(app):
 
     app.add_handler(CommandHandler('endsemester', end_semester_cmd))
 
-    for major in MAJORS:
-        app.add_handler(CommandHandler(major, get_timetable_cmd))
-
     app.add_handler(CallbackQueryHandler(change_timetable_day, pattern="^tt_"))
+
+    # 📌 Social reaction/trending tools. Reply button routing remains unchanged.
+    app.add_handler(CallbackQueryHandler(reaction_button_callback, pattern=r"^rx:"))
+    app.add_handler(CommandHandler("add_reaction", add_reaction_cmd))
+    app.add_handler(CommandHandler("whois", whois_cmd))
+    app.add_handler(CommandHandler("weekly_preview", weekly_preview_cmd))
+    app.add_handler(CommandHandler("rig_trending", rig_trending_cmd))
+    app.add_handler(CommandHandler("fake_reply", fake_reply_cmd))
+    app.add_handler(CommandHandler("creator_undo", creator_undo_cmd))
+    setup_reaction_jobs(app)

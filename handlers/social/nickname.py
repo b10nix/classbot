@@ -85,6 +85,9 @@ async def nickname_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return RECEIVE_NICKNAME
 
     db = get_db()
+    if db is None:
+        await update.message.reply_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
+        return ConversationHandler.END
 
     # 📌 2. Case-Insensitive Duplicate Check (တခြားသူ ယူထားပြီးသား ဟုတ်/မဟုတ် စစ်ဆေးခြင်း)
     escaped_nick = re.escape(new_nick)
@@ -139,8 +142,25 @@ async def nickname_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         if query.data == "savenick_yes":
-            new_nick = context.user_data.get('new_nick', 'Unknown')
+            new_nick = context.user_data.get('new_nick')
+            if not new_nick:
+                await query.edit_message_text("⚠️ Session သက်တမ်းကုန်သွားပါပြီ။ /nickname ဖြင့် ပြန်စပါ။")
+                return ConversationHandler.END
             if db is not None:
+                escaped_nick = re.escape(new_nick)
+                conflict = await db.user_settings.find_one({
+                    "$or": [
+                        {"nickname": {"$regex": f"^{escaped_nick}$", "$options": "i"}},
+                        {"emoji": {"$regex": f"^{escaped_nick}$", "$options": "i"}},
+                    ],
+                    "user_id": {"$ne": user_id},
+                })
+                if conflict:
+                    await query.edit_message_text(
+                        f"⚠️ <b>{html.escape(new_nick)}</b> ကို အခြားသူက အရင်ယူသွားပါပြီ။ /nickname ဖြင့် အသစ်ပြန်ရွေးပါ။",
+                        parse_mode=ParseMode.HTML,
+                    )
+                    return ConversationHandler.END
                 # 📌 4. Save နှိပ်လျှင် nick_changed: True ဟု မှတ်မည်
                 await db.user_settings.update_one(
                     {"user_id": user_id},

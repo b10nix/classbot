@@ -33,8 +33,9 @@ async def setmajor_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     current_major = await get_user_major(user_id)
     if not context.args:
         majors_str = ", ".join(m.upper() for m in VALID_MAJORS)
+        active_label = current_major.upper() if current_major else "Not Set"
         return await update.message.reply_text(
-            f"🏛 <b>လက်ရှိ Active Major:</b> <code>{current_major.upper()}</code>\n\n"
+            f"🏛 <b>လက်ရှိ Active Major:</b> <code>{active_label}</code>\n\n"
             f"ပြောင်းလဲလိုပါက: <code>/setmajor &lt;major&gt;</code>\n"
             f"Available Majors: <code>{majors_str}</code>",
             parse_mode=ParseMode.HTML
@@ -49,6 +50,8 @@ async def setmajor_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     db = get_db()
+    if db is None:
+        return await update.message.reply_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
     await db.user_settings.update_one(
         {"user_id": user_id},
         {"$set": {"active_major": target_major}},
@@ -75,6 +78,8 @@ async def setsemester_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await update.message.reply_text("⛔ ဤ Command ကို Super Admin များသာ သုံးခွင့်ရှိသည်။")
 
     db = get_db()
+    if db is None:
+        return await update.message.reply_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
     if not context.args:
         docs = await db.academic_settings.find({}).sort("major", 1).to_list(length=None)
         if not docs:
@@ -166,7 +171,7 @@ async def setsemester_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             parse_mode=ParseMode.HTML
         )
     elif mode == "advance":
-        res = await advance_major_students_semester(major, sem_int, user_id)
+        res = await advance_major_students_semester(major, sem_int, user_id, academic_year=acad_year)
         await query.edit_message_text(
             f"✅ <b>[{major.upper()}] Semester Advanced to Sem-{res['semester_roman']}</b>\n"
             f"━━━━━━━━━━━━━━━━━━\n"
@@ -217,6 +222,8 @@ async def setgroupmajor_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     db = get_db()
+    if db is None:
+        return await update.message.reply_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
     await db.group_routes.update_one(
         {"group_id": gid},
         {"$set": {"primary_major": major}, "$addToSet": {"majors": major}},
@@ -290,6 +297,8 @@ async def addec_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     target_uid = int(raw_id)
     db = get_db()
+    if db is None:
+        return await update.message.reply_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
 
     await db.ec_roles.update_one(
         {"major": major, "nickname": nickname},
@@ -324,6 +333,8 @@ async def delec_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await update.message.reply_text("❌ Major အမည် မမှန်ကန်ပါ။")
 
     db = get_db()
+    if db is None:
+        return await update.message.reply_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
     res = await db.ec_roles.delete_one({"major": major, "nickname": nickname})
     if res.deleted_count:
         await update.message.reply_text(
@@ -339,6 +350,8 @@ async def eclist_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     db = get_db()
+    if db is None:
+        return await update.message.reply_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
     query = {}
     if context.args:
         m = normalize_major(context.args[0])

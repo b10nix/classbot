@@ -25,7 +25,7 @@ async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYP
             pass
 
     # Send detailed traceback to LOG_GROUP_ID
-    if LOG_GROUP_ID != 0:
+    if LOG_GROUP_ID != 0 and context.error is not None:
         tb_list = traceback.format_exception(None, context.error, context.error.__traceback__)
         tb_string = "".join(tb_list)
         short_tb = tb_string[-1500:] if len(tb_string) > 1500 else tb_string

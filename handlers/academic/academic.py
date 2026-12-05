@@ -1,8 +1,6 @@
 # handlers/academic/academic.py
 
-import os
 import logging
-import asyncio
 import html
 import random
 from datetime import datetime, timedelta, timezone
@@ -16,6 +14,7 @@ from utils.constants import (
     get_default_majors_for_group, get_major_group_ids,
 )
 from utils.auth import is_super_admin
+from utils.helpers import schedule_delete
 from services.major_service import (
     normalize_major,
     get_user_major,
@@ -26,7 +25,6 @@ from services.major_service import (
 from services.finance_service import build_major_filter
 
 logger = logging.getLogger(__name__)
-OWNER_ID = int(os.getenv("OWNER_ID", "0"))
 T_SUBJECT, T_DATE, T_TIME, T_LEAD_HOURS, T_CONTENT = range(70, 75)
 TASK_USER_DATA_KEYS = {
     "t_edit_id", "t_type", "t_major", "t_reminder_lead_hours", "t_date_str",
@@ -144,22 +142,9 @@ async def _resolve_academic_major(update: Update, context: ContextTypes.DEFAULT_
 
 
 # ================= 🗑 Auto Delete Helpers =================
-background_tasks = set()
-
-
-async def delayed_delete_task(bot, chat_id, msg_ids, delay):
-    await asyncio.sleep(delay)
-    for msg_id in msg_ids:
-        try:
-            await bot.delete_message(chat_id=chat_id, message_id=msg_id)
-        except Exception:
-            pass
-
-
 def schedule_academic_delete(context, chat_id, msg_ids, delay=60):
-    task = asyncio.create_task(delayed_delete_task(context.bot, chat_id, msg_ids, delay))
-    background_tasks.add(task)
-    task.add_done_callback(background_tasks.discard)
+    """Delegate academic auto-deletion to the centralized JobQueue scheduler."""
+    schedule_delete(context, chat_id, msg_ids, delay)
 
 
 # ================= 🔔 ၁၀ မိနစ်ကြိုတင် သတိပေးစနစ် (ROUTING SYSTEM) =================
@@ -298,7 +283,7 @@ async def build_timetable_message(major: str, day_idx: int):
             if "periods" in record:
                 all_periods.extend(record["periods"])
 
-        all_periods.sort(key=lambda x: x["time"])
+        all_periods.sort(key=lambda x: str(x.get("time", "")))
 
         for p in all_periods:
             has_class = True
@@ -373,6 +358,7 @@ async def show_tasks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     major = await _resolve_academic_major(update, context)
     if not major:
         return await update.message.reply_text("⚠️ သင်၏ Major ကို အတည်ပြု၍ မရပါ။ သက်ဆိုင်ရာ Major Group မှ ပြန်စမ်းပါ။")
+
     db = get_db(major=major)
     if db is None:
         return await update.message.reply_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
@@ -483,6 +469,7 @@ async def add_task_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return ConversationHandler.END
 
     cmd = update.message.text.split()[0].lower()
+
     db = get_db(major=major)
     if db is None:
         await update.message.reply_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
@@ -650,6 +637,11 @@ async def t_content_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
         _clear_task_user_data(context)
         return ConversationHandler.END
 
+    if not target_dt:
+        await update.message.reply_text("⚠️ Session အချိန်အချက်အလက် ပျောက်နေပါသည်။ ပြန်စတင်ပါ။")
+        _clear_task_user_data(context)
+        return ConversationHandler.END
+
     db = get_db(major=major)
     if db is None:
         await update.message.reply_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
@@ -794,7 +786,7 @@ async def del_class(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args
     if len(args) < 3:
         return await update.message.reply_text(
-            "⚠️ `/delclass <Day> <Time> <Major>`",
+            "⚠️ <code>/delclass &lt;Day&gt; &lt;Time&gt; &lt;Major&gt;</code>",
             parse_mode=ParseMode.HTML
         )
 
@@ -818,7 +810,7 @@ async def del_class(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def clear_day(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if len(context.args) < 2:
         return await update.message.reply_text(
-            "⚠️ အသုံးပြုနည်း: `/clearday <Day> <Major>`",
+            "⚠️ အသုံးပြုနည်း: <code>/clearday &lt;Day&gt; &lt;Major&gt;</code>",
             parse_mode=ParseMode.HTML
         )
 
