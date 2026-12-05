@@ -27,69 +27,148 @@ The bot is built around asynchronous handlers, MongoDB-backed records and role-a
 
 > The V4.5 label is used for this feature-and-maintenance release. The code name remains **Plumber**.
 
-## `02` — System modules
+## `02` — Command & Feature Reference
 
-### 🎓 Academic operations
+Every command below is verified against [register.py](file:///c:/Users/ASUS/Documents/project/handlers/register.py) and its handler modules. Commands that collect multi-step input (such as `/register`, `/roll`, `/post`, `/confess`, `/newfund`, `/collect`) should be run in a **private DM** with the bot unless noted otherwise.
 
-- **Timetable** — view class schedules by Major and use supported Major shortcuts.
-- **Class reminders** — scheduled reminders for configured Major groups.
-- **Tasks & tutorials** — add, view and edit academic tasks, with due-date reminders.
-- **Attendance** — open a session with a PIN, close it from its inline control and review attendance dates.
-- **75% attendance calculator** — use `/skip` to estimate the remaining absence allowance.
+> **Supported Majors:** `ceit` (legacy alias `it`), `ep`, `ec`, `archi` (alias `arch`), `mc`, `mech` (alias `me`), `civil` (alias `c`).
 
-Common commands:
+### 🧭 General & Navigation
 
-```text
-/timetable     /tt
-/ceit          /ep          /ec
-/archi         /mc          /mech          /civil
-/tasks         /tutorials    /skip          /rollcall
-```
+| Command | Usage | Access | Description |
+|---|---|---|---|
+| `/start` | `/start` | Public | Opens the role-aware OMNI-NET Terminal inline menu. Also handles deep links for post replies (`/start reply_<id>`) and opt-in collections (`/start col_<id>`). |
+| `/routes` | `/routes` | Super Admin | Interactive inline panel to inspect and configure Major-specific group routing. |
+| `/cancel` | `/cancel` | Public | Cancels the active conversation wizard (supported in registration, roll change, tasks, attendance roll call, skip calculator, social posts, collections, and `/list`). |
 
-### 💳 Finance & fund ledger
+### 🪪 Student Registry & Profile
 
-Major ECs can use the finance workspace to manage collections and record activity. Available command families include:
+| Command / Feature | Usage | Access | Description |
+|---|---|---|---|
+| `/register` | `/register` | Public | Guided registration wizard: Roll Number, Major (when needed), English name, phone number, and hostel status. Legacy commands `/add` and `/ph` redirect here. |
+| `/myprofile` | `/myprofile` | Public | View your registered Roll Number, Major, and profile status. |
+| Inline Search | `@bot_username <query>` | Authorized EC / Super Admin | Search students inline by Roll Number (e.g., `01`, `CEIT-01`) or name. Major ECs are scoped to their assigned Major; Super Admins can search across Majors or filter by prefix. |
 
-- Funds: `/newfund`, `/funds`, `/archive_fund`, `/unarchive_fund`
-- Payments: `/pay`, `/undo`, `/history`, `/remind`
-- Expenses and allocation: `/spend`, `/allocate`
-- Summaries and exports: `/vault`, `/report`, `/fundstat`, `/ecstat`, `/export`, `/exportfund`, `/export_finance`, `/semhistory`
+### 🔢 Roll Number Management
 
-Finance access is permission-checked. Commands that need a Fund ID, roll number or amount accept those values as arguments or request them through the relevant flow.
+| Command | Usage | Access | Description |
+|---|---|---|---|
+| `/roll` | `/roll` | Student (DM) | Request a semester roll-number change while the Major's roll-change window is open; sends approval buttons to Major ECs. |
+| `/rollstatus` | `/rollstatus [major]` | Major EC / Super Admin (DM) | View applied, EC-pending, EC-approved/staged, and remaining roll changes for the active semester. |
+| `/forceroll` | `/forceroll <old_roll> <new_roll>` or `/forceroll <major> <old_roll> <new_roll> [source_sem] [tg_id]` | Major EC / Super Admin (DM) | Force-update a student's roll number into the active semester (Major-scoped for ECs). |
+| `/rollwindow` | `/rollwindow <major> open [days]` or `/rollwindow <major> close` | Super Admin | Open (default 14 days) or close the student roll-change request window for a Major. |
+| `/rollfinalize` | `/rollfinalize <major>` | Super Admin (DM) | Finalize all EC-approved roll changes for a Major in one preflighted batch after the window closes, and notify students. |
+| `/reconcilerolls` | `/reconcilerolls [apply]` | Super Admin | Run a dry-run roll/major reconciliation report; pass `apply` to execute reviewed fixes. |
 
-### 🪪 Student registry
+### 🎓 Academic, Timetable & Attendance
 
-Student self-registration uses one guided flow rather than separate `/add` and `/ph` steps:
+| Command | Usage | Access | Description |
+|---|---|---|---|
+| `/timetable`, `/tt` | `/timetable` or `/tt` | Public | View the timetable for your detected Major, with inline day-switching buttons. |
+| Major shortcuts | `/ceit`, `/ep`, `/ec`, `/archi`, `/mc`, `/mech`, `/civil`, `/it` | Public | View the timetable directly for a specific Major (`/it` is a legacy alias for `/ceit`). |
+| `/tasks`, `/tutorials` | `/tasks` / `/tutorials` | Public | List upcoming assignments/tasks or tutorials/exams for the resolved Major. |
+| `/skip` | `/skip` | Public | Interactive 75% attendance / remaining absence allowance calculator. |
+| `/rollcall` | `/rollcall` | Public | Enter the session PIN provided by your teacher/EC to mark attendance. |
+| `/addclass` | `/addclass <Day> <Time> <Major> <Room> <Teacher> <Subject>` | Major EC / Super Admin | Add a class period to a Major's timetable (`all` Major requires Super Admin). |
+| `/delclass` | `/delclass <Day> <Time> <Major>` | Major EC / Super Admin | Delete a class period from a Major's timetable. |
+| `/clearday` | `/clearday <Day> <Major>` | Major EC / Super Admin | Clear all scheduled classes for a given day and Major. |
+| `/addtask`, `/addtutorial` | `/addtask` / `/addtutorial` | Major EC / Super Admin | Interactive wizard to create a Task or Tutorial (Subject, Date, Time, reminder lead-hours, Content). |
+| `/edittask`, `/edittutorial` | `/edittask <ID>` / `/edittutorial <ID>` | Major EC / Super Admin | Interactive wizard to edit an existing Task or Tutorial by short ID. |
+| `/attendance` | `/attendance` | Major EC / Approver / Super Admin | Open a PIN-based attendance session for the Major; close it using the inline **Close Attendance** button. |
+| `/dates` | `/dates` | Major EC / Approver / Super Admin | Browse recorded attendance dates and session details via inline pagination. |
+| `/autott_status`, `/autott_on`, `/autott_off` | `/autott_status` / `/autott_on` / `/autott_off` | Super Admin | Check, enable, or disable automated class-reminder broadcasts (independent of Task/Tutorial reminders). |
 
-```text
-/register
-/myprofile
-```
+### 💳 Finance, Funds & Collections
 
-The registration flow gathers a roll number, Major selection when needed, English name, phone number and hostel status before confirmation. Major assignment is resolved from configured Major group membership; the flow should not guess a Major when it cannot resolve one.
+All finance operations are Major-scoped and permission-checked.
 
-EC tools include student lists and supported record maintenance commands such as `/list`, `/hostel`, `/setphone` and `/settg`.
+| Command | Usage | Access | Description |
+|---|---|---|---|
+| `/newfund` | `/newfund` | Major EC / Super Admin | Interactive wizard to create a new class fund. |
+| `/funds` | `/funds` | Major EC / Super Admin | View and manage Major funds (edit, soft-cancel, reactivate, status) via inline buttons. |
+| `/pay` | `/pay [RollNo] [FundID] [Amount]` | Major EC / Super Admin | Record a student's fund payment (supports both direct arguments and interactive selection). |
+| `/undo` | `/undo <RollNo>` | Major EC / Super Admin | Reverse the latest recorded payment for a student after selecting the fund and confirming inline. |
+| `/spend` | `/spend <amount> <reason>` | Major EC / Super Admin | Atomically validate balance and record an EC expense. |
+| `/allocate` | `/allocate <username_or_id> <amount>` | Major EC / Super Admin | Atomically transfer collected funds from your EC ledger to another EC in the same Major. |
+| `/me` | `/me` | Major EC / Super Admin | View your personal EC finance dashboard (collected, transferred in/out, spent, net in hand). |
+| `/ecstat` | `/ecstat` | Major EC / Super Admin | Browse EC finance dashboards by Major (Super Admins can view all Majors). |
+| `/assign_ec` | `/assign_ec <EC_Nick> <Roll1> [Roll2 ...]` | Major EC / Super Admin | Assign students to an EC for collection tracking. |
+| `/archive_fund`, `/unarchive_fund` | `/archive_fund` / `/unarchive_fund` | Major EC / Super Admin | Move a fund to or from the archived/deposited list via inline selection. |
+| `/nuke` | `/nuke` | Major EC / Super Admin | Permanently delete a fund and its `paid_funds` entries; requires peer approval from another active EC in the same Major (retains audit/history logs). |
+| `/vault` | `/vault` | Major EC / Super Admin | View the Major's overall finance summary (carry-over, collected, spent, net balance). |
+| `/report` | `/report [FundID]` | Major EC / Super Admin | View paid vs. unpaid students for a selected fund. |
+| `/fundstat` | `/fundstat [FundID]` | Major EC / Super Admin | View per-EC collection breakdown for a selected fund. |
+| `/history` | `/history <RollNo>` | Major EC / Super Admin | View a student's payment history. |
+| `/remind` | `/remind [FundID]` | Major EC / Super Admin | Preview unpaid students for a fund and send payment reminders after inline confirmation. |
+| `/export` | `/export [all]` | Major EC / Super Admin (`all`: Super Admin) | Export student records to CSV/Excel (`all` exports across all Majors). |
+| `/exportfund` | `/exportfund [FundID]` | Major EC / Super Admin | Export a fund's paid/unpaid breakdown as an Excel (`.xlsx`) workbook. |
+| `/export_finance` | `/export_finance` | Major EC / Super Admin | Export Major income and expense ledger as a CSV file. |
+| `/semhistory` | `/semhistory` | Major EC / Super Admin | Browse archived semester finance summaries via inline buttons. |
+| `/collect` | `/collect` | Major EC / Super Admin (DM) | Interactive wizard to create an opt-in collection (event/shirt/trip) and publish a join button to the Major's bound channel. |
+| `/collection` | `/collection` | Major EC / Super Admin | Manage opt-in collections (view participants, quick-pay, edit price/deadline, close, remind) via inline dashboard. |
+| `/setchannel` | `/setchannel <channel_id>` or `/setchannel <major> <channel_id>` (Super Admin) | Major EC / Super Admin | Bind a Telegram Channel ID (`-100...`, where bot is Admin) for `/collect` posts. |
 
-### 💬 Community & identity
+### 👥 Student Record Maintenance (EC)
 
-- `/confess` and `/confess1` — confession workflows.
-- `/post` — submit a community post from the bot DM.
-- `/nickname` — manage the supported nickname feature.
-- **Replies** — respond through a published post's Reply button; the bot routes the reply to the related discussion destination.
-- **Moderation** — eligible moderators can approve or reject pending content. Moderation actions are recorded in the configured log group.
+| Command | Usage | Access | Description |
+|---|---|---|---|
+| `/list` | `/list` | Major EC / Super Admin | View registered vs. unregistered roll numbers; prompts for official total student count if not yet set for the semester. |
+| `/hostel` | `/hostel` | Major EC / Super Admin | List students who reside in hostels. |
+| `/setphone` | `/setphone <RollNo> <Phone>` | Major EC / Super Admin | Update a student's registered phone number. |
+| `/settg` | `/settg <RollNo> <Username>` | Major EC / Super Admin | Link or update a student's Telegram username. |
 
-Use the bot in a private chat for flows that ask questions or collect a submission. The exact steps shown by the bot are authoritative for each workflow.
+### 🏛️ Major, EC & Semester Administration
 
-### 🛠️ Utilities
+| Command | Usage | Access | Description |
+|---|---|---|---|
+| `/setmajor` | `/setmajor <major>` | Super Admin / Multi-Major EC | Switch your active Admin/Finance workspace Major. |
+| `/setsemester` | `/setsemester <major> <1-12> [academic_year]` | Super Admin | View or update a Major's active semester and academic year. |
+| `/setgroupmajor` | `/setgroupmajor <major> [group_id]` | Super Admin | Tag a Telegram group with a Major for automatic Major detection. |
+| `/addec` | `/addec <major> <nickname> <telegram_id>` | Super Admin | Register or update an active EC in `ec_roles` for a Major. |
+| `/delec` | `/delec <major> <nickname>` | Super Admin | Deactivate/remove an EC role from a Major. |
+| `/eclist` | `/eclist [major]` | Super Admin | List registered ECs (filtered by Major or across all Majors). |
+| `/endsemester` | `/endsemester <semester_name> <starting_balance> <ec_name>` | Super Admin | Archive active Major funds for the ending semester and carry forward opening balance (non-destructive). |
 
-| Area | Commands |
-|---|---|
-| General | `/weather`, `/wifi`, `/status`, `/creator` |
-| Text / encoding | `/encrypt`, `/decrypt`, `/bin2hex`, `/hex2bin` |
-| Group utilities | `/mention`, `/addcmd1`, `/addcmd2`, `/addcmd3`, `/delcmd` |
-| Major / EC administration | `/setmajor`, `/setsemester`, `/setgroupmajor`, `/routes`, `/addec`, `/delec`, `/eclist` |
+### 💬 Social, Confessions & Moderation
 
-Some commands are restricted to group administrators, a registered Major EC, Super Admins or the Owner. A command appearing in this document does not bypass the permission checks enforced by the bot.
+| Command / Feature | Usage | Access | Description |
+|---|---|---|---|
+| `/confess` | `/confess` | Public (Class Member, DM) | Submit a named confession for moderator approval and group publishing. |
+| `/confess1` | `/confess1` | Public (Class Member, DM) | Submit an anonymous confession for moderator approval and group publishing. |
+| `/post` | `/post` | Public (Class Member, DM) | Submit a community post or announcement for approval and publishing to allowed groups. |
+| `/nickname` | `/nickname` | Public (DM) | Set or update your community nickname (subject to quota). |
+| Reply & Reactions | Inline **Reply** / `❤️` `🔥` `💀` buttons | Public | Published posts include inline reaction buttons (`rx:...`) and a **Reply** deep-link (`/start reply_<id>`) to send replies. |
+| `/post999` | `/post999` | Public (Disabled) | Reserved Ghost Post placeholder; currently disabled and directs users to `/post`. |
+| `/resetnick` | `/resetnick <user_id\|nickname\|all>` | Super Admin | Reset nickname-change quota for a user or all users. |
+| `/add_reaction` | `/add_reaction <1\|2\|3> <postid>` | Owner / Creator | Add bonus reaction count (`1`=❤️, `2`=🔥, `3`=💀) to a published post. |
+| `/whois` | `/whois <postid>` | Owner / Creator | Inspect sender identity metadata for a published post. |
+| `/weekly_preview` | `/weekly_preview` | Owner / Creator | Preview the weekly trending posts summary. |
+| `/rig_trending` | `/rig_trending <postid> ...` | Owner / Creator | Adjust trending post score/selection for testing or curation. |
+| `/fake_reply` | `/fake_reply ...` | Owner / Creator | Post a simulated/curated reply on a published post. |
+| `/creator_undo` | `/creator_undo` | Owner / Creator | Undo the last Creator reaction/trending action. |
+
+### 🛠️ Utilities, Group Tools & Bot Administration
+
+| Command | Usage | Access | Description |
+|---|---|---|---|
+| `/weather` | `/weather` | Public | Fetch current weather information (also runs an automated Mon–Fri 07:30 AM alert). |
+| `/wifi` | `/wifi` | Public | View saved campus Wi-Fi credentials (with inline pagination). |
+| `/status` | `/status` | Public | View bot runtime, CPU/memory, and database status. |
+| `/creator` | `/creator` | Public | View bot creator and version information. |
+| `/encrypt`, `/decrypt` | `/encrypt <text>` / `/decrypt <text>` | Public | Encode or decode text. |
+| `/bin2hex`, `/hex2bin` | `/bin2hex <binary>` / `/hex2bin <hex>` | Public | Convert between binary and hexadecimal representations. |
+| `/mention` | `/mention [message]` | Group Admin / Owner | Mention group members in a class group with an optional announcement. |
+| `/addcmd1`, `/addcmd2`, `/addcmd3` | `/addcmd1 <trigger> <text>` / `/addcmd2 <trigger> <text>` / `/addcmd3 <trigger> <text>` (reply to photo) | Group Admin / Super Admin | Create dynamic custom `/` commands (HTML reply, plain text, or photo reply). Saved triggers run automatically when invoked as `/<trigger>`. |
+| `/delcmd` | `/delcmd <trigger>` | Group Admin / Super Admin | Delete a custom command trigger. |
+| `/setcooldown` | `/setcooldown` | Owner | Configure global confession cooldown via inline buttons. |
+| `/setusercd` | `/setusercd <User_ID> <Minutes>` | Owner | Set a per-user confession cooldown. |
+| `/setlimit` | `/setlimit <count>` | Owner | Set the daily confession/post limit per user. |
+| `/approvers` | `/approvers` | Owner | Add or remove confession/post approvers via inline panel. |
+| `/import` | `/import` (reply to CSV in group) | Owner | Import student/member records from a replied CSV file. |
+| `/addwifi`, `/delwifi` | `/addwifi <SSID> <Password>` / `/delwifi <SSID>` | Owner | Add or delete Wi-Fi records shown by `/wifi`. |
+| `/addegg`, `/delegg` | `/addegg <UserID> <Message>` / `/delegg <UserID>` | Owner | Add or remove custom Easter-egg replies for a user ID. |
+| `/adddummy` | `/adddummy` | Super Admin | Insert dummy/test records for staging verification only. |
+| Custom Emoji Inspector | Send/forward a custom emoji | Owner | Automatically replies with the Telegram custom emoji ID. |
 
 ## `03` — Access model
 
