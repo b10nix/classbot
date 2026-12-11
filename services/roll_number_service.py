@@ -311,6 +311,29 @@ async def set_current_semester(
         "timestamp": now_str
     }
     await db.academic_audit_logs.insert_one(audit_entry)
+
+    # Requests made in the previous semester/year must not remain active and
+    # block the student's next /roll request. Keep the records for audit history.
+    if previous_semester != sem_int or previous_year != new_year:
+        now = datetime.now(timezone.utc)
+        await db.roll_change_requests.update_many(
+            {
+                "major": canon_major,
+                "active": True,
+                "$or": [
+                    {"semester": {"$ne": sem_int}},
+                    {"academic_year": {"$ne": new_year}},
+                ],
+            },
+            {"$set": {
+                "status": "expired",
+                "active": False,
+                "decided_at": now,
+                "delete_after": now + timedelta(seconds=300),
+                "decision_error": "Semester/Academic Year changed before the request was decided.",
+            }},
+        )
+
     return audit_entry
 
 
@@ -363,7 +386,8 @@ async def get_current_roll_number(user_id: int, major: str | None = None) -> str
 async def advance_major_students_semester(
     major: str,
     target_semester: int | str,
-    admin_id: int
+    admin_id: int,
+    academic_year: str | None = None,
 ) -> dict:
     """
     Deliberate, admin-triggered operation to advance existing students in a major
@@ -378,10 +402,15 @@ async def advance_major_students_semester(
     now_str = get_mm_now_str()
 
     # 1. Update academic_settings first (logs audit event)
-    await set_current_semester(canon_major, sem_int, admin_id)
+    await set_current_semester(canon_major, sem_int, admin_id, academic_year=academic_year)
 
     # 2. Keep roll_no short; semester is stored separately in current_semester.
-    students = await db.student_info.find({"major": canon_major}).to_list(length=None)
+    student_query = (
+        {"$or": [{"major": canon_major}, {"major": {"$exists": False}}]}
+        if canon_major == "ceit"
+        else {"major": canon_major}
+    )
+    students = await db.student_info.find(student_query).to_list(length=None)
     updated_count = 0
 
     for st in students:
@@ -408,7 +437,9 @@ async def advance_major_students_semester(
                 "roll_number": r_int,
                 "roll_number_str": r_str,
                 "roll_no": r_str,
-                "updated_at": now_str
+                "updated_at": now_str,
+                # /roll is one-time per semester, not once for the student's lifetime.
+                "roll_change_used": False,
             },
             "$unset": {"student_id": ""}
         }
@@ -447,6 +478,7 @@ async def reconcile_legacy_student_records(dry_run: bool = True, major: str | No
     - Detects duplicate (major, roll_number) pairs and unresolved/malformed roll numbers.
     - Never overwrites `paid_funds` or `payment_history`.
     """
+    canon_scope: str | None = None
     if major:
         canon_scope = normalize_major_strict(major)
         db = get_db(major=canon_scope)
@@ -457,7 +489,15 @@ async def reconcile_legacy_student_records(dry_run: bool = True, major: str | No
     if db is None:
         raise RuntimeError("Database connection unavailable.")
 
-    students = await db.student_info.find({}).to_list(length=None)
+    if canon_scope and not is_major_database_enabled():
+        student_query: dict = (
+            {"$or": [{"major": canon_scope}, {"major": {"$exists": False}}]}
+            if canon_scope == "ceit"
+            else {"major": canon_scope}
+        )
+    else:
+        student_query = {}
+    students = await db.student_info.find(student_query).to_list(length=None)
     settings_docs = await db.academic_settings.find({}).to_list(length=None)
     configured_semesters = {
         doc["major"]: doc["current_semester"]
@@ -479,10 +519,10 @@ async def reconcile_legacy_student_records(dry_run: bool = True, major: str | No
             unresolved.append({"_id": doc_id, "roll_no": raw_roll, "name": st.get("name"), "reason": str(e)})
             continue
 
-        major = st.get("major") or parsed.get("major")
-        if not major and is_major_database_enabled() and canon_scope:
-            major = canon_scope
-        if not major:
+        detected_major = st.get("major") or parsed.get("major")
+        if not detected_major and is_major_database_enabled() and canon_scope:
+            detected_major = canon_scope
+        if not detected_major:
             unresolved.append({
                 "_id": doc_id,
                 "roll_no": raw_roll,
@@ -492,7 +532,7 @@ async def reconcile_legacy_student_records(dry_run: bool = True, major: str | No
             continue
 
         try:
-            canon_major = normalize_major_strict(major)
+            canon_major = normalize_major_strict(detected_major)
         except RollNumberError as e:
             unresolved.append({"_id": doc_id, "roll_no": raw_roll, "name": st.get("name"), "reason": str(e)})
             continue

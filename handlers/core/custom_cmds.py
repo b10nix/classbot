@@ -1,7 +1,7 @@
 # handlers/core/custom_cmds.py
 
-import os
 import logging
+import html
 from telegram import Update
 from telegram.ext import ContextTypes
 from telegram.constants import ParseMode
@@ -11,7 +11,6 @@ from utils.auth import is_super_admin
 from utils.helpers import schedule_delete
 
 logger = logging.getLogger(__name__)
-OWNER_ID = int(os.getenv("OWNER_ID", "0"))
 FOOTER = "\n\n<pre>System by Ben | Omni-Net 🟢</pre>"
 
 
@@ -52,7 +51,7 @@ async def add_custom_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         schedule_delete(context, chat_id, warn.message_id, 5)
         return
 
-    cmd_text = msg.text.split()[0].lower()
+    cmd_text = msg.text.split()[0].split('@')[0].lower()
     style = 1 if '1' in cmd_text else (2 if '2' in cmd_text else 3)
     trigger = context.args[0].lower().replace('/', '')
     response = " ".join(context.args[1:])
@@ -86,7 +85,7 @@ async def add_custom_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         upsert=True
     )
 
-    success = await context.bot.send_message(chat_id, f"<pre>💾 Saved /{trigger}</pre>", parse_mode=ParseMode.HTML)
+    success = await context.bot.send_message(chat_id, f"<pre>💾 Saved /{html.escape(trigger)}</pre>", parse_mode=ParseMode.HTML)
     schedule_delete(context, chat_id, success.message_id, 5)
 
 
@@ -116,7 +115,7 @@ async def del_custom_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await db.custom_cmds.delete_one({"trigger": trigger, "chat_id": chat_id})
 
-    success = await context.bot.send_message(chat_id, f"<pre>🗑️ Deleted /{trigger}</pre>", parse_mode=ParseMode.HTML)
+    success = await context.bot.send_message(chat_id, f"<pre>🗑️ Deleted /{html.escape(trigger)}</pre>", parse_mode=ParseMode.HTML)
     schedule_delete(context, chat_id, success.message_id, 5)
 
 
@@ -146,7 +145,7 @@ async def handle_custom_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         sent = None
         if res['style'] == 1:
             sent = await update.message.reply_text(
-                f"<b>🟢 SYSTEM RESPONSE</b>\n<pre>{res['response']}</pre>{FOOTER}",
+                f"<b>🟢 SYSTEM RESPONSE</b>\n<pre>{html.escape(str(res.get('response', '')))}</pre>{FOOTER}",
                 parse_mode=ParseMode.HTML
             )
         elif res['style'] == 2:

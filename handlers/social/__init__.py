@@ -22,3 +22,14 @@ __all__ = [
     "nickname_start", "nickname_receive", "nickname_action", "reset_nickname_quota_cmd",
     "reply_start", "reply_receive"
 ]
+from .reactions import (
+    reaction_button_callback, add_reaction_cmd, whois_cmd,
+    weekly_preview_cmd, rig_trending_cmd, fake_reply_cmd, creator_undo_cmd,
+    setup_reaction_jobs,
+)
+
+__all__ += [
+    "reaction_button_callback", "add_reaction_cmd", "whois_cmd",
+    "weekly_preview_cmd", "rig_trending_cmd", "fake_reply_cmd",
+    "creator_undo_cmd", "setup_reaction_jobs",
+]

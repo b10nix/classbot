@@ -200,7 +200,7 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "• <code>/confess</code> — နာမည်ဖော်ပြသော confession ပို့ရန်\n"
             "• <code>/confess1</code> — Anonymous confession ပို့ရန်\n"
             "• <code>/post</code> — Post/ကြေညာချက် တင်ရန်\n"
-            "• Published post ပေါ်က Reply button ကိုသုံး၍ တုံ့ပြန်နိုင်ပါတယ်။\n\n"
+            "• Published post ပေါ်က Reply button ကိုသုံး၍ တုံ့ပြန်နိုင်ပြီး <code>❤️ 🔥 💀</code> reaction buttons များဖြင့် vote ပေးနိုင်ပါတယ်။\n\n"
             "<b>Profile</b>\n"
             "• <code>/nickname</code> — မိမိ nickname သတ်မှတ်/ပြင်ဆင်ရန်\n\n"
             "<i>Bot က မေးတဲ့အဆင့်တိုင်းမှာ Cancel button ပါလာပါက ၎င်းကိုနှိပ်၍ ရပ်နိုင်ပါတယ်။</i>"
@@ -230,10 +230,11 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data == "menu_info":
         body = (
-            "<b>ကျောင်းသား စာရင်းသွင်းခြင်း</b>\n"
-            "• <code>/register</code> — Roll, Major, English name, phone နှင့် hostel အချက်အလက်ကို အဆင့်လိုက် ဖြည့်ရန်\n"
-            "• <code>/myprofile</code> — ကိုယ့် roll, Major နှင့် profile status ကြည့်ရန်\n\n"
-            "<b>Student Search</b>\n"
+            "<b>ကျောင်းသား စာရင်းသွင်းခြင်းနှင့် Roll ပြင်ဆင်ခြင်း</b>\n"
+            "• <code>/register</code> — Roll, Major, English name, phone နှင့် hostel အချက်အလက်ကို အဆင့်လိုက် ဖြည့်ရန် (<code>/add</code>, <code>/ph</code> များက ဤ flow သို့ ပို့ပေးပါမည်)\n"
+            "• <code>/myprofile</code> — ကိုယ့် roll, Major နှင့် profile status ကြည့်ရန်\n"
+            "• <code>/roll</code> — Roll Change Window ဖွင့်ထားချိန်တွင် Roll number ပြောင်းလဲခွင့်တောင်းရန် (Bot DM)\n\n"
+            "<b>Student Search (EC / Admin)</b>\n"
             "Bot ကို Inline mode မှ ရှာဖွေရန် <code>@bot_username</code> နောက်တွင် roll number (ဥပမာ <code>01</code>) သို့မဟုတ် အမည် ရိုက်ထည့်ပါ။\n\n"
             "<i>မိမိ၏ မှန်ကန်သော Major နှင့် Roll Number ကို အသုံးပြုပါ။</i>"
         )
@@ -289,10 +290,10 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "<b>Task / Tutorial</b>\n"
                 "• <code>/addtask</code> — Task အသစ်ဖန်တီးရန်\n"
                 "• <code>/addtutorial</code> — Tutorial အသစ်ဖန်တီးရန်\n"
-                "• <code>/edittask</code> — ရှိပြီးသား Task ပြင်ရန်\n"
-                "• <code>/edittutorial</code> — ရှိပြီးသား Tutorial ပြင်ရန်\n\n"
-                "Task/Tutorial wizard မှ Subject, Due Date, Due Time, reminder lead-hours နဲ့ content-ийг дарааллаар оруулна. အဆင့်တိုင်းက Inline Cancel-ээр အဆုံးлэжနိုင်ပါတယ်.\n"
-                "<i>Class/Task/Tutorial ကို зөвхөн သက်ဆိုင်ရာ Major GP-дသာ ပို့သည်။ Major GP ID မသတ်မှတ်ထားပါက fallback မလုပ်ပါ။</i>"
+                "• <code>/edittask &lt;ID&gt;</code> — ရှိပြီးသား Task ပြင်ရန်\n"
+                "• <code>/edittutorial &lt;ID&gt;</code> — ရှိပြီးသား Tutorial ပြင်ရန်\n\n"
+                "Task/Tutorial wizard မှ Subject, Due Date, Due Time, reminder lead-hours နှင့် content တို့ကို အဆင့်လိုက် ထည့်သွင်းနိုင်ပါတယ်။ အဆင့်တိုင်းကို Inline Cancel ဖြင့် ရပ်ဆိုင်းနိုင်ပါတယ်။\n"
+                "<i>Class/Task/Tutorial များကို သက်ဆိုင်ရာ Major GP ထဲသို့သာ ပို့ပါသည်။ Major GP ID မသတ်မှတ်ထားပါက fallback မလုပ်ပါ။</i>"
             )
             return await _show_page(query, "📚 EC OPS // ACADEMIC", body, back_to="menu_ec", back_label="⬅️ EC Center")
 
@@ -309,11 +310,15 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if data == "menu_ec_students":
             body = (
-                "<b>Student Records</b>\n"
+                "<b>Student Records &amp; Roll Management</b>\n"
                 "• <code>/list</code> — စာရင်းသွင်းပြီး/မပြီး roll number အခြေအနေ ကြည့်ရန်\n"
                 "• <code>/hostel</code> — အဆောင်နေကျောင်းသားစာရင်း ကြည့်ရန်\n"
                 "• <code>/setphone &lt;RollNo&gt; &lt;Phone&gt;</code> — ကျောင်းသားဖုန်း ပြင်ရန်\n"
-                "• <code>/settg &lt;RollNo&gt; &lt;Username&gt;</code> — Telegram username ချိတ်ရန်\n\n"
+                "• <code>/settg &lt;RollNo&gt; &lt;Username&gt;</code> — Telegram username ချိတ်ရန်\n"
+                "• <code>/rollstatus [major]</code> — Roll change request အခြေအနေ စစ်ရန် (Bot DM)\n"
+                "• <code>/preroll [major]</code> — Finalize မလုပ်မီ Staged roll / Conflicts / Transferred စီမံရန် (Bot DM)\n"
+                "• <code>/rollfill [major]</code> — Roll အလွတ် (Gaps) များကို ဘေးကင်းစွာ ရှေ့တိုးဖြည့်ရန် (Bot DM)\n"
+                "• <code>/forceroll &lt;old_roll&gt; &lt;new_roll&gt;</code> — Roll number ကို တိုက်ရိုက်ပြင်ဆင်ရန် (Bot DM)\n\n"
                 "<b>EC / Fund Assignment</b>\n"
                 "• <code>/assign_ec &lt;EC_Nick&gt; &lt;Roll1&gt; &lt;Roll2&gt; ...</code> — ကျောင်းသားများကို EC နဲ့ ခွဲဝေရန်\n"
                 "• <code>/allocate &lt;username_or_id&gt; &lt;amount&gt;</code> — Finance collection allocation ချိန်ညှိရန်\n"
@@ -342,6 +347,10 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "• <code>/exportfund</code> — ရန်ပုံငွေရွေးပြီး Excel ဖိုင်ထုတ်ရန်။\n"
                 "• <code>/export_finance</code> — ဝင်ငွေနဲ့ သုံးငွေစာရင်းကို CSV ဖိုင်ထုတ်ရန်။\n"
                 "• <code>/semhistory</code> — အရင် semester တွေရဲ့ ငွေစာရင်းမှတ်တမ်းကို ကြည့်ရန်။\n\n"
+                "<b>Opt-in Collections (Event / စာရင်းကောက်ခံမှု)</b>\n"
+                "• <code>/collect</code> — Opt-in collection အသစ်ဖန်တီးပြီး Channel သို့ ပို့ရန် (Bot DM)\n"
+                "• <code>/collection</code> — Collection စာရင်း၊ quick-pay၊ edit နှင့် close စီမံရန်\n"
+                "• <code>/setchannel &lt;channel_id&gt;</code> — Collection post တင်မည့် Channel ချိတ်ဆက်ရန်\n\n"
                 "<b>အန္တရာယ်ရှိသော Fund အပြီးဖျက်ခြင်း — /nuke</b>\n"
                 "• <code>/nuke</code> — /funds ထဲက Active, Archived, Completed, Cancelled Fund များကို ရွေးပြီး အပြီးဖျက်ရန်။\n"
                 "  ၁။ ဖျက်မယ့် Fund ကို ရွေးပြီး Fund ID, status နဲ့ ထိခိုက်မယ့် student data ကို စစ်ပါ။\n"
@@ -387,7 +396,10 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "<b>Group Routing</b>\n"
             "• <code>/setgroupmajor &lt;major&gt; [group_id]</code> — Group ကို Major tag ချိတ်ရန်\n"
             "• <code>/routes</code> — Configure လုပ်ထားသော Major-specific GP routing ပြင်ရန်\n\n"
-            "<b>Migration Safety</b>\n"
+            "<b>Roll Change Window &amp; Migration Safety</b>\n"
+            "• <code>/rollwindow &lt;major&gt; open [days]</code> / <code>close</code> — Roll change window ဖွင့်/ပိတ်ရန်\n"
+            "• <code>/rollfinalize &lt;major&gt;</code> — Preview စစ်ဆေးပြီး Staged roll changes (နှင့် optional gap fill) အသက်သွင်းရန် (Bot DM)\n"
+            "• <code>/preroll [major]</code> / <code>/rollfill [major]</code> — Pre-roll staging နှင့် post-finalization gap fill (Bot DM)\n"
             "• <code>/reconcilerolls</code> — Dry-run report သာကြည့်ရန်\n"
             "• <code>/reconcilerolls apply</code> — စိစစ်ပြီးမှ reconciliation အသုံးချရန်\n\n"
             "Available Major codes: <code>ceit</code>, <code>ep</code>, <code>ec</code>, <code>archi</code>, <code>mc</code>, <code>mech</code>, <code>civil</code>."
@@ -432,6 +444,9 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "• <code>/addwifi &lt;SSID&gt; &lt;Password&gt;</code> / <code>/delwifi &lt;SSID&gt;</code> — Wi-Fi record စီမံရန်\n"
             "• <code>/addegg &lt;UserID&gt; &lt;Message&gt;</code> / <code>/delegg &lt;UserID&gt;</code> — Easter egg response စီမံရန်\n"
             "• Custom emoji message တစ်ခုကို ပို့/forward လုပ်ပါ — emoji ID ကို ပြန်ပေးပါမယ်။\n\n"
+            "<b>Creator Social / Reaction Tools</b>\n"
+            "• <code>/add_reaction &lt;1|2|3&gt; &lt;postid&gt;</code> / <code>/whois &lt;postid&gt;</code>\n"
+            "• <code>/weekly_preview</code> / <code>/rig_trending</code> / <code>/fake_reply</code> / <code>/creator_undo</code>\n\n"
             "<i>ဤ Owner-only စာမျက်နှာကို OWNER_ID ပိုင်ရှင်တစ်ဦးတည်းသာ ဖွင့်နိုင်ပါတယ်။</i>"
         )
         return await _show_page(query, "👑 OWNER ACCESS // SYSTEM SETTINGS", body, back_to="menu_superadmin", back_label="⬅️ Super Admin Console")

@@ -3,7 +3,6 @@
 
 import logging
 import html
-from datetime import datetime, timezone, timedelta
 from telegram import Update
 from telegram.ext import ContextTypes
 from telegram.constants import ParseMode
@@ -16,10 +15,6 @@ from services.finance_service import build_major_filter, build_fund_major_filter
 from services.audit_service import log_audit
 
 logger = logging.getLogger(__name__)
-
-
-def _mm_now() -> datetime:
-    return datetime.now(timezone(timedelta(hours=6, minutes=30)))
 
 
 async def end_semester_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -127,7 +122,6 @@ async def end_semester_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         # Keep immutable old details in semester_archives. Reset only current-period counters.
         for ledger in ledgers:
-            old_expenses = ledger.get("expenses", []) or []
             await db.ec_ledgers.update_one({"_id": ledger["_id"]}, {"$set": {
                 "total_spent": 0, "transferred_in": 0, "transferred_out": 0,
                 "expenses": [], "current_semester": current_semester,

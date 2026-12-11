@@ -1,6 +1,6 @@
 # handlers/core/routing.py
 
-import os
+import html
 import logging
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
@@ -35,29 +35,34 @@ def _major_route_group_ids() -> list[int]:
     return list(dict.fromkeys(gid for ids in MAJOR_GROUP_IDS.values() for gid in ids))
 
 
+async def _build_groups_menu_markup(bot) -> InlineKeyboardMarkup:
+    kb = []
+    for gid in _major_route_group_ids():
+        try:
+            chat = await bot.get_chat(gid)
+            raw_title = chat.title or f"Group ID: {gid}"
+            title = raw_title[:30] + "..." if len(raw_title) > 30 else raw_title
+        except Exception:
+            title = f"Group ID: {gid}"
+        kb.append([InlineKeyboardButton(f"⚙️ {title}", callback_data=f"route_grp_{gid}")])
+    kb.append([InlineKeyboardButton("❌ Cancel", callback_data="route_cancel")])
+    return InlineKeyboardMarkup(kb)
+
+
+_ROUTE_MENU_TEXT = (
+    "🎛 <b>MAJOR GROUP ROUTING SYSTEM</b>\n\n"
+    "သတ်မှတ်ထားသော Major သီးသန့် GP များ၏ routing ကိုသာ ပြင်ဆင်နိုင်ပါသည်။\n"
+    "CLASS_GROUP_ID shared GP များကို ဒီနေရာတွင် မသုံးပါ။"
+)
+
+
 async def route_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_super_admin(update.effective_user.id):
         return await update.message.reply_text("⚠️ Super Admin Only")
 
-    kb = []
     msg = await update.message.reply_text("🔄 Data ဆွဲယူနေပါသည်...")
-
-    for gid in _major_route_group_ids():
-        try:
-            chat = await context.bot.get_chat(gid)
-            title = chat.title[:30] + "..." if len(chat.title) > 30 else chat.title
-        except Exception:
-            title = f"Group ID: {gid}"
-        kb.append([InlineKeyboardButton(f"⚙️ {title}", callback_data=f"route_grp_{gid}")])
-
-    kb.append([InlineKeyboardButton("❌ Cancel", callback_data="route_cancel")])
-    await msg.edit_text(
-        "🎛 <b>MAJOR GROUP ROUTING SYSTEM</b>\n\n"
-        "သတ်မှတ်ထားသော Major သီးသန့် GP များ၏ routing ကိုသာ ပြင်ဆင်နိုင်ပါသည်။\n"
-        "CLASS_GROUP_ID shared GP များကို ဒီနေရာတွင် မသုံးပါ။",
-        reply_markup=InlineKeyboardMarkup(kb),
-        parse_mode=ParseMode.HTML
-    )
+    markup = await _build_groups_menu_markup(context.bot)
+    await msg.edit_text(_ROUTE_MENU_TEXT, reply_markup=markup, parse_mode=ParseMode.HTML)
 
 
 async def route_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -85,13 +90,13 @@ async def route_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         try:
             chat = await context.bot.get_chat(gid)
-            title = chat.title
+            title = chat.title or str(gid)
         except Exception:
             title = str(gid)
 
         primary_txt = f"<code>{primary_major.upper()}</code>" if primary_major else "<i>Shared / Multi-Major</i>"
         await query.edit_message_text(
-            f"🎛 <b>ROUTING FOR:</b> {title}\n"
+            f"🎛 <b>ROUTING FOR:</b> {html.escape(str(title))}\n"
             f"🏛 <b>Authoritative Major:</b> {primary_txt}\n\n"
             f"အောက်ပါ Major များကို အဖွင့်/အပိတ် (Toggle) လုပ်နိုင်ပါသည်။\n"
             f"<i>(Major ၁ ခုတည်းသာ ဖွင့်ထားပါက ထို Group သည် ၎င်း Major ၏ Authoritative Group အလိုအလျောက် ဖြစ်သွားပါမည်)</i>",
@@ -102,45 +107,32 @@ async def route_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data.startswith("route_tog_"):
         parts = data.split("_")
         gid = int(parts[2])
-        major = parts[3]
+        major = normalize_major(parts[3])
+        if not major:
+            return
 
         doc = await db.group_routes.find_one({"group_id": gid}) if db is not None else None
         configured = get_default_majors_for_group(gid)
         default_allowed = list(configured) if configured else list(MAJORS)
-        allowed = list(doc.get("majors", default_allowed)) if doc else default_allowed
-        allowed = list({normalize_major(value) for value in allowed if normalize_major(value)})
+        raw_allowed = list(doc.get("majors", default_allowed)) if doc else default_allowed
+        normalized_allowed = sorted({normalize_major(value) for value in raw_allowed if normalize_major(value)})
 
-        if major in allowed:
-            allowed.remove(major)
+        if major in normalized_allowed:
+            normalized_allowed.remove(major)
         else:
-            allowed.append(major)
+            normalized_allowed.append(major)
 
         # Synchronize primary_major: if exactly 1 major is active, bind it as primary_major
-        normalized_allowed = list({normalize_major(m) for m in allowed if normalize_major(m)})
         primary_major = normalized_allowed[0] if len(normalized_allowed) == 1 else None
 
         if db is not None:
-            update_doc = {"$set": {"majors": allowed, "primary_major": primary_major}}
+            update_doc = {"$set": {"majors": normalized_allowed, "primary_major": primary_major}}
             await db.group_routes.update_one({"group_id": gid}, update_doc, upsert=True)
 
         await query.edit_message_reply_markup(
-            reply_markup=_build_group_route_keyboard(gid, allowed, primary_major)
+            reply_markup=_build_group_route_keyboard(gid, normalized_allowed, primary_major)
         )
 
     elif data == "route_back":
-        kb = []
-        for gid in _major_route_group_ids():
-            try:
-                chat = await context.bot.get_chat(gid)
-                title = chat.title[:30] + "..." if len(chat.title) > 30 else chat.title
-            except Exception:
-                title = f"Group ID: {gid}"
-            kb.append([InlineKeyboardButton(f"⚙️ {title}", callback_data=f"route_grp_{gid}")])
-        kb.append([InlineKeyboardButton("❌ Cancel", callback_data="route_cancel")])
-        await query.edit_message_text(
-            "🎛 <b>MAJOR GROUP ROUTING SYSTEM</b>\n\n"
-            "သတ်မှတ်ထားသော Major သီးသန့် GP များ၏ routing ကိုသာ ပြင်ဆင်နိုင်ပါသည်။\n"
-            "CLASS_GROUP_ID shared GP များကို ဒီနေရာတွင် မသုံးပါ။",
-            reply_markup=InlineKeyboardMarkup(kb),
-            parse_mode=ParseMode.HTML
-        )
+        markup = await _build_groups_menu_markup(context.bot)
+        await query.edit_message_text(_ROUTE_MENU_TEXT, reply_markup=markup, parse_mode=ParseMode.HTML)

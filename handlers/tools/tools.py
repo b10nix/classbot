@@ -2,9 +2,10 @@
 
 import os
 import time
+import asyncio
+import html
 import base64
 import psutil
-import subprocess
 import platform
 import random
 import logging
@@ -12,14 +13,15 @@ from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
 from telegram.constants import ParseMode
 from database.db import get_db
+from utils.auth import is_owner
 from utils.helpers import schedule_delete
 
 logger = logging.getLogger(__name__)
-OWNER_ID = int(os.getenv("OWNER_ID", "0"))
 BOT_START_TIME = time.time()
 
+
 async def is_admin_check(update: Update) -> bool:
-    return update.effective_user.id == OWNER_ID
+    return bool(update.effective_user and is_owner(update.effective_user.id))
 
 # ================= 👤 CREATOR & EASTER EGGS =================
 async def add_egg(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -39,9 +41,13 @@ async def add_egg(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def del_egg(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_admin_check(update): return
     if not context.args: return
+    try:
+        target_id = int(context.args[0])
+    except ValueError:
+        return await update.message.reply_text("⚠️ UserID သည် ဂဏန်းဖြစ်ရမည်။")
     db = get_db()
     if db is None: return
-    await db.easter_eggs.delete_one({"user_id": int(context.args[0])})
+    await db.easter_eggs.delete_one({"user_id": target_id})
     await update.message.reply_text("🗑️ Easter Egg ဖျက်လိုက်ပါပြီ။")
 
 async def show_creator(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -52,7 +58,10 @@ async def show_creator(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if db is not None:
         egg = await db.easter_eggs.find_one({"user_id": user.id})
         if egg:
-            egg_text = f"\n\n[ 🔓 Hidden Note Unlocked for @{user.username or user.first_name} ]\n<i>\"{egg['message']}\"</i>"
+            egg_text = (
+                f"\n\n[ 🔓 Hidden Note Unlocked for @{html.escape(user.username or user.first_name or 'User')} ]"
+                f"\n<i>\"{html.escape(str(egg.get('message', '')))}\"</i>"
+            )
 
     text = f"""👤 <b>ENTITY IDENTIFICATION</b>
 ━━━━━━━━━━━━━━━━━━
@@ -79,16 +88,25 @@ async def show_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     minutes = (uptime_sec % 3600) // 60
     uptime_str = f"{days}d {hours}h {minutes}m" if days > 0 else f"{hours}h {minutes}m"
 
-    try:
-        cpu_out = subprocess.check_output("cat /proc/cpuinfo | grep 'model name' | head -1", shell=True).decode().strip()
-        cpu_name = cpu_out.split(":")[1].strip()
-    except Exception:
-        cpu_name = platform.processor() or "Unknown CPU"
+    def _read_cpu_name() -> str:
+        try:
+            if os.path.exists("/proc/cpuinfo"):
+                with open("/proc/cpuinfo", "r", encoding="utf-8", errors="replace") as fp:
+                    for line in fp:
+                        if line.lower().startswith("model name") and ":" in line:
+                            return line.split(":", 1)[1].strip()
+        except Exception:
+            logger.debug("Could not read CPU model from /proc/cpuinfo", exc_info=True)
+        return platform.processor() or "Unknown CPU"
 
-    import html
+    # psutil's interval sampling sleeps; subprocess access can also block.
+    # Run both in worker threads so /status does not stall other bot updates.
+    cpu_name, cpu_usage = await asyncio.gather(
+        asyncio.to_thread(_read_cpu_name),
+        asyncio.to_thread(psutil.cpu_percent, interval=0.1),
+    )
     cpu_name_safe = html.escape(cpu_name)
     cpu_cores = psutil.cpu_count(logical=True)
-    cpu_usage = psutil.cpu_percent(interval=0.1)
 
     ram = psutil.virtual_memory()
     ram_used_mb = round(ram.used / (1024 * 1024))
@@ -166,7 +184,7 @@ async def add_wifi(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if db is None: return
     ssid, pwd = args[0], " ".join(args[1:])
     await db.wifi_networks.update_one({"ssid": ssid}, {"$set": {"password": pwd}}, upsert=True)
-    await update.message.reply_text(f"✅ WiFi '<b>{ssid}</b>' သိမ်းဆည်းပြီးပါပြီ။", parse_mode=ParseMode.HTML)
+    await update.message.reply_text(f"✅ WiFi '<b>{html.escape(str(ssid))}</b>' သိမ်းဆည်းပြီးပါပြီ။", parse_mode=ParseMode.HTML)
 
 async def del_wifi(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_admin_check(update): return
@@ -191,8 +209,8 @@ async def build_wifi_message(index: int):
 
     text = f"""📡 <b>အတန်းတွင်း WiFi ကွန်ရက်</b>
 ━━━━━━━━━━━━━━━━━━
-🏷️ <b>SSID:</b> <code>{net['ssid']}</code>
-🔑 <b>Password:</b> <code>{net['password']}</code>
+🏷️ <b>SSID:</b> <code>{html.escape(str(net.get('ssid', '')))}</code>
+🔑 <b>Password:</b> <code>{html.escape(str(net.get('password', '')))}</code>
 ━━━━━━━━━━━━━━━━━━
 💡 <i>မှတ်ချက်: Password ကို တစ်ချက်နှိပ်၍ Copy ကူးပါ။</i>"""
 
@@ -219,7 +237,10 @@ async def paginate_wifi(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if query.data == "ignore": return await query.answer()
 
     await query.answer()
-    idx = int(query.data.split('_')[-1])
+    try:
+        idx = int(query.data.split('_')[-1])
+    except ValueError:
+        return
     text, markup = await build_wifi_message(idx)
     try:
         await query.edit_message_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
@@ -237,7 +258,7 @@ async def encrypt_decrypt(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         res = "Error (Invalid Base64)"
 
-    sent = await update.message.reply_text(f"<b>🔐 CRYPTO</b>\n<pre>{res}</pre>", parse_mode=ParseMode.HTML)
+    sent = await update.message.reply_text(f"<b>🔐 CRYPTO</b>\n<pre>{html.escape(str(res))}</pre>", parse_mode=ParseMode.HTML)
     schedule_delete(context, update.effective_chat.id, [update.message.message_id, sent.message_id], 30)
 
 async def bin_to_hex(update: Update, context: ContextTypes.DEFAULT_TYPE):

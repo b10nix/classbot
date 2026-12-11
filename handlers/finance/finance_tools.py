@@ -1,6 +1,7 @@
 # handlers/finance/finance_tools.py
 
 import csv
+import html
 import io
 import re
 from datetime import datetime
@@ -26,7 +27,11 @@ from services.finance_service import (
     compute_ec_dashboard,
     format_ec_dashboard_message,
     extract_paid_amount,
-    get_short_roll
+    get_paid_amount_for_fund,
+    get_short_roll,
+    record_ec_spend,
+    sanitize_spreadsheet_cell,
+    transfer_ec_allocation,
 )
 
 
@@ -44,37 +49,33 @@ async def allocate_fund(update: Update, context: ContextTypes.DEFAULT_TYPE):
         amount = int(context.args[1])
     except ValueError:
         return await update.message.reply_text("⚠️ ငွေပမာဏသည် ဂဏန်းဖြစ်ရပါမည်။")
+    if amount <= 0:
+        return await update.message.reply_text("⚠️ လွှဲပြောင်းငွေပမာဏသည် 0 ထက်ကြီးရပါမည်။")
 
     receiver_id, _ = await resolve_ec_in_major(target_name, major)
     if not receiver_id:
         return await update.message.reply_text(f"⚠️ <b>[{major.upper()}]</b> တွင် ထို EC ကို ရှာမတွေ့ပါ။", parse_mode=ParseMode.HTML)
 
     sender_username = update.effective_user.username.lower() if update.effective_user.username else ""
-    db = get_db(major=major)
-    m_filter = build_major_filter(major)
-
-    await db.ec_ledgers.update_one(
-        {"$and": [m_filter, {"$or": [{"user_id": user_id}, {"ec_id": user_id}, {"username": sender_username}]}]},
-        {"$set": {"major": major}, "$inc": {"transferred_out": amount}},
-        upsert=True
+    chat_id = getattr(update.effective_chat, "id", None)
+    msg_id = getattr(update.message, "message_id", None)
+    idem_key = f"tg_alloc:{chat_id}:{msg_id}" if chat_id is not None and msg_id is not None else None
+    ok, err_msg, info = await transfer_ec_allocation(
+        major=major,
+        sender_id=user_id,
+        sender_username=sender_username,
+        receiver_id=receiver_id,
+        receiver_username=target_name,
+        amount=amount,
+        transfer_date=get_mm_time(),
+        idempotency_key=idem_key,
     )
-
-    await db.ec_ledgers.update_one(
-        {"$and": [m_filter, {"$or": [{"user_id": receiver_id}, {"ec_id": receiver_id}, {"username": target_name}]}]},
-        {"$set": {"major": major}, "$inc": {"transferred_in": amount}},
-        upsert=True
-    )
-
-    await db.transfers.insert_one({
-        "major": major,
-        "from_id": user_id,
-        "to_id": receiver_id,
-        "amount": amount,
-        "date": get_mm_time()
-    })
+    if not ok:
+        return await update.message.reply_text(err_msg, parse_mode=ParseMode.HTML)
 
     await update.message.reply_text(
-        f"✅ <b>[{major.upper()}]</b> EC <b>{context.args[0]}</b> ထံသို့ {amount:,} MMK လွှဲပြောင်းပေးပြီးပါပြီ။",
+        f"✅ <b>[{major.upper()}]</b> EC <b>{html.escape(context.args[0])}</b> ထံသို့ {amount:,} MMK လွှဲပြောင်းပေးပြီးပါပြီ။\n"
+        f"💰 လက်ကျန်ငွေ: <b>{info['remaining']:,} MMK</b>",
         parse_mode=ParseMode.HTML
     )
 
@@ -96,58 +97,45 @@ async def spend_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         spend_amount = int(context.args[0])
-        reason = " ".join(context.args[1:])
+        reason = " ".join(context.args[1:]).strip()
     except ValueError:
         return await update.message.reply_text("⚠️ ကျေးဇူးပြု၍ ပမာဏကို ဂဏန်းသီးသန့် ရိုက်ထည့်ပါ။")
+    if spend_amount <= 0:
+        return await update.message.reply_text("⚠️ သုံးစွဲငွေပမာဏသည် 0 ထက်ကြီးရပါမည်။")
+    if not reason:
+        return await update.message.reply_text("⚠️ သုံးစွဲသည့် အကြောင်းအရာကို ထည့်ပါ။")
 
-    dash_data = await compute_ec_dashboard(user_id, [username], major=major)
-    current_balance = dash_data["net_in_hand"]
-
-    if spend_amount > current_balance:
-        return await update.message.reply_text(
-            f"❌ <b>[{major.upper()}] ငွေမလုံလောက်ပါ။</b>\n\n"
-            f"💰 လက်ရှိသုံးစွဲနိုင်သော လက်ကျန်ငွေ: <b>{current_balance:,} MMK</b>\n"
-            f"💸 သုံးစွဲလိုသော ပမာဏ: <b>{spend_amount:,} MMK</b>",
-            parse_mode=ParseMode.HTML
-        )
-
-    new_total_spent = dash_data["total_spent"] + spend_amount
-    db = get_db(major=major)
-
-    await db.ec_ledgers.update_one(
-        {"$and": [build_major_filter(major), {"$or": [{"ec_id": user_id}, {"user_id": user_id}, {"username": username.lower()}]}]},
-        {
-            "$set": {
-                "major": major,
-                "ec_id": user_id,
-                "username": username.lower(),
-                "total_spent": new_total_spent
-            },
-            "$push": {
-                "expenses": {
-                    "amount": spend_amount,
-                    "reason": reason,
-                    "date": update.message.date.strftime("%Y-%m-%d %H:%M")
-                }
-            }
-        },
-        upsert=True
+    chat_id = getattr(update.effective_chat, "id", None)
+    msg_id = getattr(update.message, "message_id", None)
+    idem_key = f"tg_spend:{chat_id}:{msg_id}" if chat_id is not None and msg_id is not None else None
+    ok, err_msg, info = await record_ec_spend(
+        major=major,
+        user_id=user_id,
+        username=username,
+        amount=spend_amount,
+        reason=reason,
+        expense_date=update.message.date.strftime("%Y-%m-%d %H:%M"),
+        idempotency_key=idem_key,
     )
+    if not ok:
+        return await update.message.reply_text(err_msg, parse_mode=ParseMode.HTML)
 
-    try:
-        await log_audit(db, major=major, actor_id=user_id, action="ec_spend", entity_type="ec_ledger",
-                        entity_id=str(user_id), target_name=username,
-                        details={"amount": spend_amount, "reason": reason}, semester=None)
-    except Exception:
-        pass
+    db = get_db(major=major)
+    if db is not None:
+        try:
+            await log_audit(db, major=major, actor_id=user_id, action="ec_spend", entity_type="ec_ledger",
+                            entity_id=str(user_id), target_name=username,
+                            details={"amount": spend_amount, "reason": reason}, semester=None)
+        except Exception:
+            pass
 
-    remaining = current_balance - spend_amount
+    remaining = info["remaining"]
     await update.message.reply_text(
         f"✅ <b>[{major.upper()}] သုံးစွဲမှု မှတ်တမ်းတင်ပြီးပါပြီ!</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"👤 EC: @{username}\n"
+        f"👤 EC: @{html.escape(username or str(user_id))}\n"
         f"💸 သုံးစွဲငွေ: <b>{spend_amount:,} MMK</b>\n"
-        f"📝 အကြောင်းအရာ: <b>{reason}</b>\n"
+        f"📝 အကြောင်းအရာ: <b>{html.escape(reason)}</b>\n"
         f"💰 လက်ထဲတွင် ကျန်ငွေ: <b>{remaining:,} MMK</b>",
         parse_mode=ParseMode.HTML
     )
@@ -233,7 +221,7 @@ async def ecstat_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if context.args[0].lower() == "all":
                 return await _ecstat_show_member_list(update.message, context, "all", edit=False)
             if not requested:
-                return await update.message.reply_text("Major မှန်ကန်စွာ ထည့်ပါ။ ဥပမာ `/ecstat ceit` သို့မဟုတ် `/ecstat all`")
+                return await update.message.reply_text("Major မှန်ကန်စွာ ထည့်ပါ။ ဥပမာ /ecstat ceit သို့မဟုတ် /ecstat all")
             return await _ecstat_show_member_list(update.message, context, requested, edit=False)
         return await _ecstat_show_major_picker(update.message, edit=False, allow_all=True)
 
@@ -300,7 +288,7 @@ async def ecstat_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
         data = await compute_ec_dashboard(target_id, [username, target_name, str(target_id)], major=major)
         if not data.get("has_records"):
-            base = f"📊 <b>[{major.upper()}] @{target_name}</b>\nဒီ EC အတွက် finance records မရှိသေးပါ။"
+            base = f"📊 <b>[{major.upper()}] @{html.escape(str(target_name))}</b>\nဒီ EC အတွက် finance records မရှိသေးပါ။"
         else:
             base = format_ec_dashboard_message(username, data, viewed_by_admin=super_admin)
         # Explicit fund ownership list (manager id/name or existing allocation ownership).
@@ -324,17 +312,16 @@ async def ecstat_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 base += f"• {stamp} — <code>{action_text}</code> {entity}\n"
         else:
             base += "<i>Audit log ကို စတင်အသုံးပြုချိန်ကစပြီး activity အသစ်များကိုသာ ပြနိုင်ပါမယ်။</i>\n"
-        base += "\n< i >Old semester data ကို /semhistory မှ ကြည့်နိုင်ပါတယ်။</i>".replace("< i >", "<i>")
+        base += "\n<i>Old semester data ကို /semhistory မှ ကြည့်နိုင်ပါတယ်။</i>"
         keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to EC list", callback_data=f"ecstat:list:{major}:0")]])
         # Telegram's HTML message limit is 4096 chars.
         if len(base) > 3900:
             base = base[:3850] + "\n…\n<i>စာသားရှည်လွန်းသဖြင့် အတိုချုံ့ပြထားသည်။</i>"
         return await query.edit_message_text(base, reply_markup=keyboard, parse_mode=ParseMode.HTML)
-    return await query.edit_message_text("ဒီ button ကို နားမလည်ပါ။ `/ecstat` ကို ပြန်စပါ။", parse_mode=ParseMode.HTML)
+    return await query.edit_message_text("ဒီ button ကို နားမလည်ပါ။ <code>/ecstat</code> ကို ပြန်စပါ။", parse_mode=ParseMode.HTML)
 
 
 def _html_report(value) -> str:
-    import html
     return html.escape(str(value if value is not None else ""))
 
 
@@ -354,9 +341,10 @@ async def assign_ec_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     nickname = context.args[0].lower().lstrip("@")
     ec_id, _ = await resolve_ec_in_major(nickname, major)
     if not ec_id:
+        safe_nick = html.escape(nickname)
         return await update.message.reply_text(
-            f"❌ <b>[{major.upper()}]</b> မေဂျာတွင် EC Nickname '<b>{nickname}</b>' မတွေ့ပါ။\n"
-            f"<i>EC အသစ်ထည့်လိုပါက /addec {major} {nickname} &lt;telegram_id&gt; ဖြင့် အရင်ထည့်ပါ။</i>",
+            f"❌ <b>[{major.upper()}]</b> မေဂျာတွင် EC Nickname '<b>{safe_nick}</b>' မတွေ့ပါ။\n"
+            f"<i>EC အသစ်ထည့်လိုပါက /addec {major} {safe_nick} &lt;telegram_id&gt; ဖြင့် အရင်ထည့်ပါ။</i>",
             parse_mode=ParseMode.HTML
         )
 
@@ -367,19 +355,21 @@ async def assign_ec_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parsed = parse_roll_number(r)
             if parsed["major"] and parsed["major"] != major:
                 return await update.message.reply_text(
-                    f"⛔ <b>Major Mismatch:</b> <code>{r}</code> သည် <b>[{major.upper()}]</b> မှ မဟုတ်ပါ။",
+                    f"⛔ <b>Major Mismatch:</b> <code>{html.escape(r)}</code> သည် <b>[{major.upper()}]</b> မှ မဟုတ်ပါ။",
                     parse_mode=ParseMode.HTML
                 )
             r_int = parsed["roll_number"]
             or_conditions.append({"roll_number": r_int})
             or_conditions.append({"roll_no": {"$regex": rf"(?:^|-)0*{r_int}$", "$options": "i"}})
         except RollNumberError as e:
-            return await update.message.reply_text(f"⚠️ {e}", parse_mode=ParseMode.HTML)
+            return await update.message.reply_text(f"⚠️ {html.escape(str(e))}", parse_mode=ParseMode.HTML)
 
     if not or_conditions:
         return await update.message.reply_text("⚠️ မှန်ကန်သော Roll Number များ ထည့်ပေးပါ။")
 
     db = get_db(major=major)
+    if db is None:
+        return await update.message.reply_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
     query = {"$and": [build_major_filter(major), {"$or": or_conditions}]}
     result = await db.student_info.update_many(
         query,
@@ -387,7 +377,7 @@ async def assign_ec_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     await update.message.reply_text(
-        f"✅ <b>[{major.upper()}] EC @{nickname}</b> ထံသို့ ကျောင်းသား ({result.modified_count}) ယောက်ကို အောင်မြင်စွာ Assign လုပ်ပြီးပါပြီ။",
+        f"✅ <b>[{major.upper()}] EC @{html.escape(nickname)}</b> ထံသို့ ကျောင်းသား ({result.modified_count}) ယောက်ကို အောင်မြင်စွာ Assign လုပ်ပြီးပါပြီ။",
         parse_mode=ParseMode.HTML
     )
 
@@ -418,6 +408,8 @@ async def archive_fund_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     fund_id = context.args[0].lower()
     db = get_db(major=major)
+    if db is None:
+        return await update.message.reply_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
     res = await db.funds.update_one(
         {"$and": [build_fund_major_filter(major), {"fund_id": fund_id}]},
         {"$set": {"status": "archived"}}
@@ -425,7 +417,7 @@ async def archive_fund_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if res.modified_count:
         await update.message.reply_text(
-            f"✅ <b>[{major.upper()}]</b> ရန်ပုံငွေ <code>{fund_id}</code> အား ဆရာမထံ အပ်နှံပြီးကြောင်း မှတ်တမ်းတင်လိုက်ပါပြီ။",
+            f"✅ <b>[{major.upper()}]</b> ရန်ပုံငွေ <code>{html.escape(fund_id)}</code> အား ဆရာမထံ အပ်နှံပြီးကြောင်း မှတ်တမ်းတင်လိုက်ပါပြီ။",
             parse_mode=ParseMode.HTML
         )
     else:
@@ -442,6 +434,8 @@ async def unarchive_fund_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     fund_id = context.args[0].lower()
     db = get_db(major=major)
+    if db is None:
+        return await update.message.reply_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
 
     res = await db.funds.update_one(
         {"$and": [build_fund_major_filter(major), {"fund_id": fund_id}]},
@@ -452,11 +446,11 @@ async def unarchive_fund_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     if res.modified_count > 0 or res.matched_count > 0:
         await update.message.reply_text(
-            f"✅ <b>[{major.upper()}]</b> ရန်ပုံငွေ <code>{fund_id}</code> အား <b>Active</b> အဖြစ် ပြန်လည်ပြောင်းလဲလိုက်ပါပြီ။",
+            f"✅ <b>[{major.upper()}]</b> ရန်ပုံငွေ <code>{html.escape(fund_id)}</code> အား <b>Active</b> အဖြစ် ပြန်လည်ပြောင်းလဲလိုက်ပါပြီ။",
             parse_mode=ParseMode.HTML
         )
     else:
-        await update.message.reply_text(f"⚠️ <b>[{major.upper()}]</b> တွင် <code>{fund_id}</code> အမည်ဖြင့် ရန်ပုံငွေ ရှာမတွေ့ပါ။", parse_mode=ParseMode.HTML)
+        await update.message.reply_text(f"⚠️ <b>[{major.upper()}]</b> တွင် <code>{html.escape(fund_id)}</code> အမည်ဖြင့် ရန်ပုံငွေ ရှာမတွေ့ပါ။", parse_mode=ParseMode.HTML)
 
 
 async def export_finance_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -465,8 +459,10 @@ async def export_finance_report(update: Update, context: ContextTypes.DEFAULT_TY
     if not await is_major_authorized(user_id, major):
         return
 
-    await update.message.reply_text(f"⏳ <b>[{major.upper()}]</b> စာရင်းရှင်းတမ်း ဖိုင်ထုတ်လုပ်နေပါသည်...", parse_mode=ParseMode.HTML)
     db = get_db(major=major)
+    if db is None:
+        return await update.message.reply_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
+    await update.message.reply_text(f"⏳ <b>[{major.upper()}]</b> စာရင်းရှင်းတမ်း ဖိုင်ထုတ်လုပ်နေပါသည်...", parse_mode=ParseMode.HTML)
     m_filter = build_major_filter(major)
 
     output = io.StringIO()
@@ -480,13 +476,15 @@ async def export_finance_report(update: Update, context: ContextTypes.DEFAULT_TY
 
     for st in students:
         paid_funds = st.get("paid_funds", {})
+        tg_uname = st.get("tg_username") or ""
+        tg_display = f"@{tg_uname}" if tg_uname else ""
         for fund_name, amount in paid_funds.items():
             paid_val = extract_paid_amount(amount)
             writer.writerow([
-                st.get("roll_no", ""),
-                st.get("name", ""),
-                f"@{st.get('tg_username', '')}",
-                fund_name,
+                sanitize_spreadsheet_cell(st.get("roll_no", "")),
+                sanitize_spreadsheet_cell(st.get("name", "")),
+                sanitize_spreadsheet_cell(tg_display),
+                sanitize_spreadsheet_cell(fund_name),
                 paid_val
             ])
             total_collected += paid_val
@@ -501,11 +499,13 @@ async def export_finance_report(update: Update, context: ContextTypes.DEFAULT_TY
     total_ec_spent = 0
 
     for ec in ec_ledgers:
+        ec_uname = ec.get("username", "") or ""
+        ec_display = f"@{ec_uname}" if ec_uname else ""
         for exp in ec.get("expenses", ec.get("expense_history", [])):
             writer.writerow([
-                f"@{ec.get('username', '')}",
-                exp.get("date", ""),
-                exp.get("reason", ""),
+                sanitize_spreadsheet_cell(ec_display),
+                sanitize_spreadsheet_cell(exp.get("date", "")),
+                sanitize_spreadsheet_cell(exp.get("reason", "")),
                 exp.get("amount", 0)
             ])
             total_ec_spent += exp.get("amount", 0)
@@ -538,6 +538,8 @@ async def fundstat_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     fund_id = context.args[0].lower()
     db = get_db(major=major)
+    if db is None:
+        return await update.message.reply_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
     m_filter = build_major_filter(major)
 
     fund_info = await db.funds.find_one({
@@ -557,18 +559,19 @@ async def fundstat_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     for st in all_students:
         short_roll = get_short_roll(st)
-        paid_data = st.get("paid_funds", {}).get(fund_id)
-        if not paid_data:
+        paid_funds = st.get("paid_funds") if isinstance(st.get("paid_funds"), dict) else {}
+        paid_data = next((v for k, v in paid_funds.items() if str(k).strip().casefold() == fund_id), None)
+        amount_paid = get_paid_amount_for_fund(st, fund_id)
+        if amount_paid <= 0:
             unpaid_count += 1
             continue
 
-        amount_paid = extract_paid_amount(paid_data)
         if isinstance(paid_data, dict):
             collected_by_data = paid_data.get("collected_by", "ec")
             if isinstance(collected_by_data, dict):
                 for ec_name, ec_amt in collected_by_data.items():
                     if ec_amt > 0:
-                        display_ec = ec_name.capitalize()
+                        display_ec = str(ec_name).capitalize()
                         ec_collections.setdefault(display_ec, {"amount": 0, "rolls": set()})
                         ec_collections[display_ec]["amount"] += ec_amt
                         ec_collections[display_ec]["rolls"].add(short_roll)
@@ -578,26 +581,23 @@ async def fundstat_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 ec_collections[display_ec]["amount"] += amount_paid
                 ec_collections[display_ec]["rolls"].add(short_roll)
         elif isinstance(paid_data, (int, float)) and amount_paid > 0:
-            display_ec = st.get("assigned_ec", "ec").capitalize()
+            display_ec = str(st.get("assigned_ec") or "ec").capitalize()
             ec_collections.setdefault(display_ec, {"amount": 0, "rolls": set()})
             ec_collections[display_ec]["amount"] += amount_paid
             ec_collections[display_ec]["rolls"].add(short_roll)
 
-        if amount_paid > 0:
-            total_collected += amount_paid
-        else:
-            unpaid_count += 1
+        total_collected += amount_paid
 
     msg = (
-        f"📊 <b>[{major.upper()}] FUND REPORT: {fund_name}</b>\n"
+        f"📊 <b>[{major.upper()}] FUND REPORT: {html.escape(str(fund_name))}</b>\n"
         f"🎯 Target Amount: {target_amount:,} MMK / student\n"
-        f"👤 Manager: <b>@{manager}</b>\n"
+        f"👤 Manager: <b>@{html.escape(str(manager))}</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n\n"
         f"📥 <b>EC များ၏ ကောက်ခံပေးသွင်းမှု:</b>\n"
     )
     if ec_collections:
         for ec_name, data in ec_collections.items():
-            msg += f"• {ec_name}: {data['amount']:,} MMK ({len(data['rolls'])} ဦး)\n"
+            msg += f"• {html.escape(ec_name)}: {data['amount']:,} MMK ({len(data['rolls'])} ဦး)\n"
     else:
         msg += "<i>လက်ရှိ ကောက်ခံရရှိထားသော ငွေမရှိသေးပါ</i>\n"
 
@@ -606,7 +606,7 @@ async def fundstat_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if ec_collections:
         for ec_name, data in ec_collections.items():
             rolls_str = ", ".join(sorted(list(data["rolls"])))
-            msg += f"{ec_name} : {rolls_str}\n"
+            msg += f"{html.escape(ec_name)} : {html.escape(rolls_str)}\n"
     else:
         msg += "<i>မရှိသေးပါ</i>\n"
 

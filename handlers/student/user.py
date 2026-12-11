@@ -20,6 +20,7 @@ from services.roll_number_service import (
     normalize_roll_input,
     get_current_semester,
     get_mm_now_str,
+    parse_roll_number,
 )
 from services.registration_service import normalize_student_name, normalize_phone_number
 from handlers.student.student_data import build_student_message, get_active_funds_for_major
@@ -93,6 +94,47 @@ def _major_roll_filter(major: str, roll_int: int, roll_str: str) -> dict:
     }
 
 
+def _record_semester(student: dict) -> int | None:
+    """Resolve the semester represented by a student's current roll record.
+
+    `current_semester` is authoritative. Older records may instead carry a
+    canonical Sem-II-CEIT-XX roll string. Numeric-only legacy records have no
+    semester marker and are treated as current for backward compatibility.
+    """
+    raw_semester = student.get("current_semester")
+    if raw_semester is not None:
+        try:
+            return int(raw_semester)
+        except (TypeError, ValueError):
+            pass
+
+    for field in ("roll_no", "roll_number_str", "legacy_roll_no"):
+        raw_roll = student.get(field)
+        if raw_roll is None:
+            continue
+        try:
+            parsed = parse_roll_number(str(raw_roll))
+        except (RollNumberError, TypeError, ValueError):
+            continue
+        if parsed.get("semester") is not None:
+            return int(parsed["semester"])
+    return None
+
+
+async def _find_roll_in_semester(db, major: str, roll_int: int, roll_str: str, semester: int):
+    """Find a duplicate roll only within the active semester, not roll history."""
+    candidates = await db.student_info.find(
+        _major_roll_filter(major, roll_int, roll_str)
+    ).to_list(length=None)
+    for candidate in candidates:
+        candidate_semester = _record_semester(candidate)
+        # A known different semester is a separate roll namespace. Unknown
+        # numeric-only legacy records remain in scope until they are migrated.
+        if candidate_semester is None or candidate_semester == int(semester):
+            return candidate
+    return None
+
+
 async def _send_step(update: Update, text: str, **kwargs):
     """Edit the current prompt after a callback, otherwise send a new DM message."""
     if update.callback_query:
@@ -128,7 +170,7 @@ async def _ask_name_for_major(update: Update, context: ContextTypes.DEFAULT_TYPE
         return ConversationHandler.END
 
     try:
-        existing_roll = await db.student_info.find_one(_major_roll_filter(major, roll_int, roll_str))
+        existing_roll = await _find_roll_in_semester(db, major, roll_int, roll_str, semester)
     except Exception:
         logger.exception("Could not check duplicate roll for Major=%s roll=%s", major, roll_str)
         _clear_register_data(context)
@@ -544,7 +586,7 @@ async def user_register_confirm_callback(update: Update, context: ContextTypes.D
             await query.edit_message_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
             return ConversationHandler.END
 
-        duplicate = await db.student_info.find_one(_major_roll_filter(major, roll_int, roll_str))
+        duplicate = await _find_roll_in_semester(db, major, roll_int, roll_str, semester)
         if duplicate:
             _clear_register_data(context)
             await query.edit_message_text(

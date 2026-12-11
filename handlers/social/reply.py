@@ -25,9 +25,15 @@ async def reply_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return ConversationHandler.END
 
     post_id = parts[1]
-    group_id = int(parts[2])
+    try:
+        group_id = int(parts[2])
+    except ValueError:
+        return ConversationHandler.END
 
     db = get_db()
+    if db is None:
+        await update.message.reply_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
+        return ConversationHandler.END
     pub_post = await db.published_posts.find_one({"post_id": post_id})
     if not pub_post:
         await update.message.reply_text("⚠️ ဤ Post အား Database တွင် ရှာမတွေ့တော့ပါ။", parse_mode=ParseMode.HTML)
@@ -68,6 +74,9 @@ async def reply_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return ConversationHandler.END
 
     db = get_db()
+    if db is None:
+        await update.message.reply_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
+        return ConversationHandler.END
     pub_post = await db.published_posts.find_one({"post_id": post_id})
     if not pub_post:
         await update.message.reply_text("⚠️ ဤ Post အား Database တွင် ရှာမတွေ့တော့ပါ။", parse_mode=ParseMode.HTML)
@@ -97,9 +106,8 @@ async def reply_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
             log_id = f"{str(uuid.uuid4())[:5].upper()}"
             display_user = get_safe_user_link(update.effective_user)
 
-            # မူလ Post ၏ စာသားကို အစမ်းပြသရန် ရှာဖွေခြင်း
-            orig_post = await db.pending_posts.find_one({"post_id": post_id})
-            orig_msg_text = orig_post.get("msg", "Unknown Post") if orig_post else "Unknown Post"
+            # မူလ Post ၏ စာသားကို အစမ်းပြသရန် published_posts မှ ယူခြင်း
+            orig_msg_text = pub_post.get("msg") or "Unknown Post"
 
             # စာကြောင်းရှည်နေပါက ပထမစာကြောင်းကိုသာ ဖြတ်ယူပြသမည့်စနစ်
             short_orig_msg = orig_msg_text.split('\n')[0]
