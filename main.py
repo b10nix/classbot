@@ -17,6 +17,7 @@ logger = get_logger(__name__)
 logger.info(f"🟢 Loaded Super Admins: {os.getenv('SUPER_ADMINS')}")
 
 from database.db import connect_db, close_db, get_db
+from services.avatar_service import close_avatar_service, init_avatar_service
 from services.finance_service import recover_pending_transfers
 from services.major_service import ensure_multi_major_migration
 from services.roll_mapping_service import (
@@ -50,10 +51,12 @@ async def on_startup(application):
     roll_recovery = await recover_interrupted_roll_batches()
     if roll_recovery.get("checked"):
         logger.info("Interrupted roll batch recovery summary: %s", roll_recovery)
+    init_avatar_service(application)
 
 
 async def on_shutdown(application):
     logger.info("Shutting down Bot and closing Database connection...")
+    await close_avatar_service(application)
     await close_db()
 
 def main():

@@ -19,8 +19,10 @@ from services.roll_number_service import (
     VALID_MAJORS
 )
 from services.finance_service import build_major_filter, build_fund_major_filter, extract_paid_amount, get_funds_metadata, get_short_roll
+from services.avatar_service import get_effective_thumbnail_url, schedule_avatar_refreshes
 
 logger = logging.getLogger(__name__)
+INLINE_SEARCH_CACHE_TIME = 1
 
 
 def build_inline_student_labels(student: dict, st_major: str) -> tuple[str, str]:
@@ -43,10 +45,14 @@ def build_inline_student_result(
     """Create a clean InlineQueryResultArticle while preserving selection message behavior."""
     title, description = build_inline_student_labels(student, st_major)
     msg_text = build_student_message(student, funds)
+    thumb_url = get_effective_thumbnail_url(student)
     return InlineQueryResultArticle(
         id=str(uuid.uuid4()),
         title=title,
         description=description,
+        thumbnail_url=thumb_url,
+        thumbnail_width=160 if thumb_url else None,
+        thumbnail_height=160 if thumb_url else None,
         input_message_content=InputTextMessageContent(msg_text, parse_mode=ParseMode.HTML),
     )
 
@@ -273,6 +279,7 @@ async def inline_search(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     funds_cache: dict[str, list] = {}
     results = []
+    matched_students: list[dict] = []
 
     for student in students:
         st_major = normalize_major(student.get("major")) or extract_major_from_roll(str(student.get("roll_no", ""))) or "ceit"
@@ -284,11 +291,14 @@ async def inline_search(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if st_major not in funds_cache:
             funds_cache[st_major] = await get_active_funds_for_major(st_major)
 
+        matched_students.append(student)
         results.append(build_inline_student_result(student, st_major, funds_cache[st_major]))
         if len(results) >= 50:
             break
 
-    await update.inline_query.answer(results[:50], cache_time=1, is_personal=True)
+    await update.inline_query.answer(results[:50], cache_time=INLINE_SEARCH_CACHE_TIME, is_personal=True)
+    # Schedule background Supabase avatar refreshes strictly after answering inline_query.
+    schedule_avatar_refreshes(context, db, matched_students)
 
 
 async def add_dummy_data(update: Update, context: ContextTypes.DEFAULT_TYPE):

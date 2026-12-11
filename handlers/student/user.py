@@ -22,6 +22,7 @@ from services.roll_number_service import (
     get_mm_now_str,
     parse_roll_number,
 )
+from services.avatar_service import schedule_avatar_refreshes
 from services.registration_service import normalize_student_name, normalize_phone_number
 from handlers.student.student_data import build_student_message, get_active_funds_for_major
 
@@ -598,7 +599,7 @@ async def user_register_confirm_callback(update: Update, context: ContextTypes.D
 
         internal_id = f"stu_{uuid.uuid4().hex[:12]}"
         tg_username = update.effective_user.username
-        await db.student_info.insert_one({
+        new_student_doc = {
             "internal_id": internal_id,
             "name": name,
             "major": major,
@@ -613,7 +614,11 @@ async def user_register_confirm_callback(update: Update, context: ContextTypes.D
             "phone": phone,
             "paid_funds": {},
             "created_at": get_mm_now_str(),
-        })
+        }
+        insert_res = await db.student_info.insert_one(new_student_doc)
+        if getattr(insert_res, "inserted_id", None) is not None:
+            new_student_doc["_id"] = insert_res.inserted_id
+            schedule_avatar_refreshes(context, db, [new_student_doc])
     except Exception:
         logger.exception("Student registration save failed for user=%s", tg_id)
         _clear_register_data(context)
