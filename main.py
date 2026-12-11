@@ -16,10 +16,13 @@ logger = get_logger(__name__)
 # 📌 .env ထဲကနေ Super Admins တွေကို တကယ်ဖတ်မိလားဆိုတာ Log ထုတ်စစ်ဆေးခြင်း
 logger.info(f"🟢 Loaded Super Admins: {os.getenv('SUPER_ADMINS')}")
 
-from database.db import connect_db, close_db
+from database.db import connect_db, close_db, get_db
 from services.finance_service import recover_pending_transfers
 from services.major_service import ensure_multi_major_migration
-from services.roll_mapping_service import recover_interrupted_roll_batches
+from services.roll_mapping_service import (
+    ensure_reserved_roll_indexes,
+    recover_interrupted_roll_batches,
+)
 
 # 📌 Background Jobs အတွက် Imports
 from handlers.academic.academic import tasks_reminder_job, class_reminder_job
@@ -40,6 +43,7 @@ async def on_startup(application):
     # Idempotent schema/index check for the shared database.
     await ensure_multi_major_migration()
     await ensure_collection_indexes()
+    await ensure_reserved_roll_indexes(get_db())
     recovery_summary = await recover_pending_transfers()
     if recovery_summary.get("checked"):
         logger.info("Pending transfer recovery summary: %s", recovery_summary)

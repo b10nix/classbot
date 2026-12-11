@@ -194,6 +194,21 @@ async def stage_manual_roll(
     except RollNumberError as exc:
         raise RollChangeError("⚠️ Roll Number ကို 1 မှ 999 အတွင်း ဂဏန်းဖြင့် ထည့်ပါ။") from exc
 
+    reserved_col = getattr(db, "reserved_rolls", None)
+    if reserved_col is not None:
+        reserved_doc = await reserved_col.find_one({
+            "major": major,
+            "semester": semester,
+            "academic_year": academic_year,
+            "roll_number": new_number,
+            "status": "active",
+        })
+        if reserved_doc is not None:
+            raise RollChangeError(
+                f"🔒 Roll <code>{new_roll_str}</code> သည် Reserved Gap အဖြစ် သတ်မှတ်ထားသောကြောင့် "
+                "Target Roll အဖြစ် Stage လုပ်၍ မရပါ။"
+            )
+
     old_number = _current_roll_number(student)
     old_roll_str = f"{old_number:02d}" if old_number is not None else "?"
     student_record_id = student.get("_id")
@@ -500,6 +515,83 @@ async def mark_student_transferred(
     }
 
 
+def calculate_unfilled_roll(old_roll: int, gaps: list[int]) -> int:
+    """Shift an existing roll upward across sorted target empty gap positions."""
+    new_roll = int(old_roll)
+    for gap in sorted(set(int(g) for g in gaps)):
+        if new_roll >= gap:
+            new_roll += 1
+    return new_roll
+
+
+def _shift_with_reservations(base_num: int, applied_gaps: list[int], reserved_set: set[int]) -> int:
+    """Shift a roll downward to close `applied_gaps` while skipping every `reserved_set` slot."""
+    if not reserved_set:
+        return base_num - sum(1 for g in applied_gaps if g < base_num)
+    non_res_index = base_num - sum(1 for res in reserved_set if res < base_num)
+    gap_shift = sum(1 for g in applied_gaps if g < base_num)
+    target_index = non_res_index - gap_shift
+    if target_index < 1:
+        raise RollChangeError("⚠️ Roll gap calculation producing roll < 1; active roster inconsistency detected.")
+    pos = 0
+    seen = 0
+    while seen < target_index:
+        pos += 1
+        if pos not in reserved_set:
+            seen += 1
+    return pos
+
+
+async def ensure_reserved_roll_indexes(db) -> None:
+    """Create indexes required for active persistent roll reservations."""
+    if db is None:
+        return
+    reserved_col = getattr(db, "reserved_rolls", None)
+    if reserved_col is None or not hasattr(reserved_col, "create_index"):
+        return
+    try:
+        await reserved_col.create_index(
+            [("major", 1), ("semester", 1), ("academic_year", 1), ("roll_number", 1)],
+            unique=True,
+            partialFilterExpression={"status": "active"},
+            name="uniq_active_reserved_roll_per_term",
+        )
+        await reserved_col.create_index(
+            [("major", 1), ("semester", 1), ("academic_year", 1), ("status", 1)],
+            name="reserved_roll_term_lookup",
+        )
+    except Exception:
+        logger.exception("Could not ensure reserved_rolls indexes")
+
+
+async def load_active_reserved_rolls(
+    db,
+    major: str,
+    semester: int,
+    academic_year: str,
+    *,
+    session=None,
+) -> list[dict[str, Any]]:
+    """Return active persistent reserved-roll documents sorted ascending."""
+    if db is None:
+        return []
+    reserved_col = getattr(db, "reserved_rolls", None)
+    if reserved_col is None:
+        return []
+    kwargs = {"session": session} if session is not None else {}
+    rows = await reserved_col.find(
+        {
+            "major": major,
+            "semester": semester,
+            "academic_year": academic_year,
+            "status": "active",
+        },
+        **kwargs,
+    ).to_list(length=None)
+    rows.sort(key=lambda r: int(r.get("roll_number") or 0))
+    return rows
+
+
 async def build_roll_projection(
     db,
     *,
@@ -510,10 +602,13 @@ async def build_roll_projection(
     selected_gaps: list[int] | None = None,
     fill_all: bool = False,
 ) -> dict[str, Any]:
-    """Build projected roll mappings, conflict diagnostics, gaps, and snapshot digest."""
+    """Build projected roll mappings, conflict diagnostics, gaps, reservations, and snapshot digest."""
     settings = await db.academic_settings.find_one({"major": major}) or {}
     expected_count = get_configured_expected_count(settings)
     active_roster = await load_active_roster(db, major, semester)
+    active_reserved = await load_active_reserved_rolls(db, major, semester, academic_year)
+    reserved_rolls = sorted(int(r["roll_number"]) for r in active_reserved if r.get("roll_number") is not None)
+    reserved_set = set(reserved_rolls)
 
     staged_docs = await db.roll_change_requests.find({
         "major": major,
@@ -568,12 +663,17 @@ async def build_roll_projection(
 
     conflicts: list[dict[str, Any]] = []
     for r_num, owners in sorted(owners_by_roll.items()):
-        if len(owners) > 1:
-            conflicts.append({"roll_number": r_num, "owners": owners})
+        if len(owners) > 1 or r_num in reserved_set:
+            conflicts.append({
+                "roll_number": r_num,
+                "owners": owners,
+                "reserved_conflict": r_num in reserved_set,
+            })
 
     occupied_rolls = sorted(owners_by_roll.keys())
-    max_roll = occupied_rolls[-1] if occupied_rolls else 0
-    detected_gaps = [r for r in range(1, max_roll + 1) if r not in owners_by_roll]
+    max_roll = max([occupied_rolls[-1] if occupied_rolls else 0] + [reserved_rolls[-1] if reserved_rolls else 0])
+    # Ordinary vacant positions strictly exclude explicitly reserved roll positions.
+    detected_gaps = [r for r in range(1, max_roll + 1) if r not in owners_by_roll and r not in reserved_set]
 
     fill_all_blocked_reason: str | None = None
     if mode == "finalize_fill_gaps" or fill_all:
@@ -610,6 +710,11 @@ async def build_roll_projection(
         for g in cleaned_gaps:
             if g < 1:
                 raise RollChangeError(f"⚠️ Roll Gap <code>{g}</code> သည် 1 ထက်ငယ်နေပါသည်။")
+            if g in reserved_set:
+                raise RollChangeError(
+                    f"🔒 Roll <code>{g:02d}</code> သည် Persistent Reserved Position ဖြစ်သဖြင့် "
+                    "Gap Fill ဖြင့် ဖယ်ရှား၍ မရပါ။"
+                )
             if g in owners_by_roll:
                 raise RollChangeError(
                     f"❌ Roll <code>{g:02d}</code> သည် Active Student တစ်ဦး လက်ရှိယူထားသော Roll ဖြစ်သဖြင့် "
@@ -626,8 +731,7 @@ async def build_roll_projection(
         old_num = row["old_roll"]
         if base_num is None:
             continue
-        shift = sum(1 for g in applied_gaps if g < base_num)
-        final_num = base_num - shift
+        final_num = _shift_with_reservations(base_num, applied_gaps, reserved_set)
         projected_final_rolls.append(final_num)
 
         req = row["staged_request"]
@@ -649,13 +753,18 @@ async def build_roll_projection(
             if final_num != old_num:
                 visible_changes.append(item)
 
-    # Validate strict compact invariant for Fill All when not blocked
+    # Validate strict compact non-reserved invariant for Fill All when not blocked.
     if fill_all and not fill_all_blocked_reason and not conflicts:
-        expected_seq = set(range(1, len(active_roster) + 1))
-        if len(projected_final_rolls) != len(active_roster) or set(projected_final_rolls) != expected_seq:
+        expected_slots: list[int] = []
+        pos = 1
+        while len(expected_slots) < len(active_roster):
+            if pos not in reserved_set:
+                expected_slots.append(pos)
+            pos += 1
+        if len(projected_final_rolls) != len(active_roster) or set(projected_final_rolls) != set(expected_slots):
             fill_all_blocked_reason = (
-                "⚠️ Gap Fill တွက်ချက်မှုရလဒ်သည် 01..N sequence အပြည့်အစုံ မဖြစ်ပါ။ "
-                "Student roll များကို /preroll တွင် ပြန်စစ်ဆေးပါ။"
+                "⚠️ Gap Fill တွက်ချက်မှုရလဒ်သည် compact non-reserved sequence မဖြစ်ပါ။ "
+                "Student roll များနှင့် Reserved roll များကို ပြန်စစ်ဆေးပါ။"
             )
 
     digest_payload = {
@@ -665,6 +774,10 @@ async def build_roll_projection(
         "mode": mode,
         "expected_count": expected_count,
         "applied_gaps": applied_gaps,
+        "reserved_rolls": [
+            [str(r.get("_id")), int(r.get("roll_number") or 0)]
+            for r in active_reserved
+        ],
         "roster": [
             [
                 str(s["_id"]),
@@ -703,8 +816,188 @@ async def build_roll_projection(
         "unchanged_rows": unchanged_rows,
         "conflicts": conflicts,
         "detected_gaps": detected_gaps,
+        "reserved_rolls": reserved_rolls,
+        "active_reserved_docs": active_reserved,
         "applied_gaps": applied_gaps,
         "fill_all_blocked_reason": fill_all_blocked_reason,
+        "plan_items": plan_items,
+        "visible_changes": visible_changes,
+        "snapshot_hash": snapshot_hash,
+    }
+
+
+async def build_unfill_projection(
+    db,
+    *,
+    major: str,
+    semester: int,
+    academic_year: str,
+    requested_gaps: list[int],
+) -> dict[str, Any]:
+    """Validate and project persistent reserved-roll insertion (/unfill)."""
+    if not requested_gaps:
+        raise RollChangeError("⚠️ Reserve လုပ်လိုသော Roll Number အနည်းဆုံး 1 ခု ထည့်ပါ။")
+
+    cleaned_ints: list[int] = []
+    for raw_g in requested_gaps:
+        if isinstance(raw_g, bool) or not isinstance(raw_g, int) or raw_g < 1:
+            raise RollChangeError(f"⚠️ Roll Number <code>{html.escape(str(raw_g))}</code> သည် 0 ထက်ကြီးသော ဂဏန်းဖြစ်ရပါမည်။")
+        cleaned_ints.append(int(raw_g))
+    gaps = sorted(set(cleaned_ints))
+
+    settings = await db.academic_settings.find_one({"major": major}) or {}
+    expected_count = get_configured_expected_count(settings)
+    active_roster = await load_active_roster(db, major, semester)
+    if not active_roster:
+        raise RollChangeError(f"⚠️ [{major.upper()}] Semester {semester} တွင် Active Student မရှိပါ။")
+
+    active_reserved = await load_active_reserved_rolls(db, major, semester, academic_year)
+    reserved_by_roll: dict[int, dict[str, Any]] = {}
+    for res_doc in active_reserved:
+        r_num = res_doc.get("roll_number")
+        if not isinstance(r_num, int) or r_num < 1:
+            raise RollChangeError("⚠️ Reserved Roll data မမှန်ကန်သဖြင့် /unfill ကို ရပ်ဆိုင်းလိုက်ပါသည်။")
+        if r_num in reserved_by_roll:
+            raise RollChangeError(f"⚠️ Reserved Roll <code>{r_num:02d}</code> တွင် Duplicate ဖြစ်နေပါသည်။")
+        reserved_by_roll[r_num] = res_doc
+
+    owners_by_roll: dict[int, list[dict[str, Any]]] = {}
+    for stu in active_roster:
+        r_num = _current_roll_number(stu)
+        if r_num is None or r_num < 1 or r_num > 999:
+            raise RollChangeError(
+                f"❌ Active student <code>{html.escape(str(stu.get('name') or stu.get('_id')))}</code> "
+                "တွင် Roll Number မမှန်ကန်ပါ။ Database ကို အရင်စစ်ဆေးပါ။"
+            )
+        owners_by_roll.setdefault(r_num, []).append(stu)
+
+    dupes = {r: len(rows) for r, rows in owners_by_roll.items() if len(rows) > 1}
+    if dupes:
+        dupe_str = ", ".join(f"{r:02d} ({cnt})" for r, cnt in sorted(dupes.items()))
+        raise RollChangeError(
+            f"❌ Active Roster တွင် Roll Duplicate များ ရှိနေသဖြင့် /unfill မလုပ်နိုင်ပါ: <code>{dupe_str}</code>"
+        )
+
+    overlap = sorted(set(owners_by_roll.keys()) & set(reserved_by_roll.keys()))
+    if overlap:
+        ov_str = ", ".join(f"{r:02d}" for r in overlap)
+        raise RollChangeError(
+            f"❌ Active Student နှင့် Reserved Position ထပ်နေပါသည် ({ov_str})။ Database ကို အရင်စစ်ပါ။"
+        )
+
+    all_current_positions = set(owners_by_roll.keys()) | set(reserved_by_roll.keys())
+    max_current_roll = max(all_current_positions)
+    max_allowed = min(999, max_current_roll + len(gaps))
+
+    for gap in gaps:
+        if gap < 1 or gap > max_allowed:
+            raise RollChangeError(
+                f"❌ Roll <code>{gap:02d}</code> သည် ခွင့်ပြုထားသော Range (<code>01–{max_allowed:02d}</code>) ပြင်ပရောက်နေပါသည်။"
+            )
+        if gap in reserved_by_roll:
+            raise RollChangeError(
+                f"🔒 Roll <code>{gap:02d}</code> သည် Reserve လုပ်ထားပြီးသား ဖြစ်ပါသည်။ ထပ်မံ Reserve မလုပ်နိုင်ပါ။"
+            )
+        if gap not in owners_by_roll:
+            raise RollChangeError(
+                f"⚠️ Roll <code>{gap:02d}</code> သည် လက်ရှိကတည်းက လွတ်နေသော (Empty) Roll ဖြစ်ပါသည်။\n"
+                "Occupied ဖြစ်နေသော Roll Position ကိုသာ /unfill ဖြင့် Reserve လုပ်နိုင်ပါသည်။"
+            )
+
+    shifted_reservations: list[dict[str, Any]] = []
+    final_reserved_positions: set[int] = set(gaps)
+    for res_doc in active_reserved:
+        old_res = int(res_doc["roll_number"])
+        new_res = calculate_unfilled_roll(old_res, gaps)
+        if new_res > 999:
+            raise RollChangeError("❌ Reserved roll shift သည် 999 ထက် ကျော်လွန်နေပါသည်။")
+        if new_res in final_reserved_positions:
+            raise RollChangeError(f"❌ Reserved position collision at <code>{new_res:02d}</code>.")
+        final_reserved_positions.add(new_res)
+        shifted_reservations.append({
+            "doc": res_doc,
+            "reservation_id": res_doc["_id"],
+            "old_roll": old_res,
+            "old_roll_str": f"{old_res:02d}",
+            "new_roll": new_res,
+            "new_roll_str": f"{new_res:02d}",
+            "changed": new_res != old_res,
+        })
+
+    plan_items: list[dict[str, Any]] = []
+    visible_changes: list[dict[str, Any]] = []
+    final_student_rolls: set[int] = set()
+    highest_after = max(final_reserved_positions) if final_reserved_positions else 0
+
+    for stu in active_roster:
+        old_num = _current_roll_number(stu)
+        assert old_num is not None
+        new_num = calculate_unfilled_roll(old_num, gaps)
+        if new_num > 999:
+            raise RollChangeError("❌ Shift လုပ်ပြီးနောက် Roll Number 999 ကျော်သွားသဖြင့် လုပ်ဆောင်၍ မရပါ။")
+        if new_num in final_student_rolls or new_num in final_reserved_positions:
+            raise RollChangeError(f"❌ Projected collision at Roll <code>{new_num:02d}</code>.")
+        final_student_rolls.add(new_num)
+        highest_after = max(highest_after, new_num)
+        if new_num != old_num:
+            item = {
+                "student": stu,
+                "student_id": str(stu["_id"]),
+                "student_record_id": stu["_id"],
+                "student_tg_id": stu.get("tg_id") or stu.get("user_id"),
+                "student_name": str(stu.get("name") or "Unknown"),
+                "old_roll_number": old_num,
+                "old_roll_str": format_roll_label(stu),
+                "new_roll_number": new_num,
+                "new_roll_str": f"{new_num:02d}",
+                "staged_request": None,
+                "request_id": None,
+            }
+            plan_items.append(item)
+            visible_changes.append(item)
+
+    digest_payload = {
+        "major": major,
+        "semester": semester,
+        "academic_year": academic_year,
+        "mode": "unfill",
+        "expected_count": expected_count,
+        "applied_gaps": gaps,
+        "reserved_rolls": [
+            [str(r.get("_id")), int(r.get("roll_number") or 0)]
+            for r in active_reserved
+        ],
+        "roster": [
+            [
+                str(s["_id"]),
+                _current_roll_number(s),
+                str(s.get("current_semester")),
+                str(s.get("status") or ""),
+            ]
+            for s in sorted(active_roster, key=lambda x: str(x["_id"]))
+        ],
+    }
+    snapshot_hash = hashlib.sha256(
+        json.dumps(digest_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+    return {
+        "major": major,
+        "semester": semester,
+        "academic_year": academic_year,
+        "mode": "unfill",
+        "expected_count": expected_count,
+        "active_count": len(active_roster),
+        "highest_before": max_current_roll,
+        "highest_after": highest_after,
+        "requested_gaps": gaps,
+        "applied_gaps": gaps,
+        "existing_reserved": [int(r["roll_number"]) for r in active_reserved],
+        "shifted_reservations": shifted_reservations,
+        "new_reservations": gaps,
+        "final_reserved_positions": sorted(final_reserved_positions),
+        "conflicts": [],
+        "fill_all_blocked_reason": None,
         "plan_items": plan_items,
         "visible_changes": visible_changes,
         "snapshot_hash": snapshot_hash,
@@ -723,19 +1016,28 @@ async def create_roll_preview(
     fill_all: bool = False,
     roster_verified: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    projection = await build_roll_projection(
-        db,
-        major=major,
-        semester=semester,
-        academic_year=academic_year,
-        mode=mode,
-        selected_gaps=selected_gaps,
-        fill_all=fill_all,
-    )
-    if fill_all and projection["fill_all_blocked_reason"]:
-        raise RollChangeError(projection["fill_all_blocked_reason"])
-    if projection["conflicts"]:
-        raise RollChangeError("🔴 Roll Conflicts ရှိနေသေးသဖြင့် Preview မတည်ဆောက်နိုင်ပါ။ /preroll တွင် အရင်ပြင်ပါ။")
+    if mode == "unfill":
+        projection = await build_unfill_projection(
+            db,
+            major=major,
+            semester=semester,
+            academic_year=academic_year,
+            requested_gaps=list(selected_gaps or []),
+        )
+    else:
+        projection = await build_roll_projection(
+            db,
+            major=major,
+            semester=semester,
+            academic_year=academic_year,
+            mode=mode,
+            selected_gaps=selected_gaps,
+            fill_all=fill_all,
+        )
+        if fill_all and projection["fill_all_blocked_reason"]:
+            raise RollChangeError(projection["fill_all_blocked_reason"])
+        if projection["conflicts"]:
+            raise RollChangeError("🔴 Roll Conflicts ရှိနေသေးသဖြင့် Preview မတည်ဆောက်နိုင်ပါ။ /preroll တွင် အရင်ပြင်ပါ။")
 
     token = uuid.uuid4().hex[:16]
     now = utc_now()
@@ -798,6 +1100,8 @@ async def _release_roll_lock(db, major: str, semester: int, owner_token: str) ->
 
 
 def _change_source_for_mode(mode: str, has_staged_request: bool) -> str:
+    if mode == "unfill":
+        return "roll_unfill"
     if mode == "rollfill":
         return "roll_fill"
     if mode == "finalize_fill_gaps" and not has_staged_request:
@@ -881,13 +1185,83 @@ def _build_plan_specs(
     return specs
 
 
+def _build_unfill_reservation_ops(
+    projection: dict[str, Any],
+    *,
+    major: str,
+    semester: int,
+    academic_year: str,
+    actor_id: int,
+    actor_username: str,
+    batch_id: str,
+    now: datetime,
+    now_mm: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    shift_ops: list[dict[str, Any]] = []
+    for item in projection.get("shifted_reservations") or []:
+        if not item.get("changed"):
+            continue
+        shift_ops.append({
+            "reservation_id": item["reservation_id"],
+            "old_roll": item["old_roll"],
+            "new_roll": item["new_roll"],
+            "new_roll_str": item["new_roll_str"],
+            "history_entry": {
+                "roll_number": item["old_roll"],
+                "roll_number_str": item["old_roll_str"],
+                "new_roll_number": item["new_roll"],
+                "new_roll_number_str": item["new_roll_str"],
+                "action": "shifted_by_unfill",
+                "batch_id": batch_id,
+                "actor_id": actor_id,
+                "timestamp": now_mm,
+            },
+        })
+
+    new_docs: list[dict[str, Any]] = []
+    for r_num in projection.get("new_reservations") or []:
+        r_str = f"{int(r_num):02d}"
+        new_docs.append({
+            "_id": uuid.uuid4().hex,
+            "major": major,
+            "semester": semester,
+            "academic_year": academic_year,
+            "roll_number": int(r_num),
+            "roll_number_str": r_str,
+            "status": "active",
+            "created_by": actor_id,
+            "created_by_username": actor_username or "",
+            "created_at": now,
+            "created_at_mm": now_mm,
+            "updated_at": now,
+            "updated_at_mm": now_mm,
+            "reason": "reserved_via_unfill",
+            "source_command": "unfill",
+            "batch_id": batch_id,
+            "position_history": [
+                {
+                    "roll_number": int(r_num),
+                    "roll_number_str": r_str,
+                    "action": "created",
+                    "batch_id": batch_id,
+                    "actor_id": actor_id,
+                    "timestamp": now_mm,
+                }
+            ],
+        })
+    return shift_ops, new_docs
+
+
 async def _verify_post_commit_invariants(
     db,
     *,
     major: str,
     semester: int,
+    academic_year: str,
     specs: list[dict[str, Any]],
     fill_all: bool,
+    mode: str = "",
+    expected_reserved_positions: list[int] | None = None,
     session=None,
 ) -> None:
     kwargs = {"session": session} if session is not None else {}
@@ -917,10 +1291,27 @@ async def _verify_post_commit_invariants(
     if dupes:
         raise RollChangeError(f"🚨 Post-commit duplicate roll detected: {dupes}")
 
+    active_reserved = await load_active_reserved_rolls(db, major, semester, academic_year, session=session)
+    reserved_set = {int(r["roll_number"]) for r in active_reserved if r.get("roll_number") is not None}
+    overlap = set(seen_rolls.keys()) & reserved_set
+    if overlap:
+        raise RollChangeError(f"🚨 Post-commit active student placed in reserved roll(s): {sorted(overlap)}")
+
+    if mode == "unfill" and expected_reserved_positions is not None:
+        if reserved_set != set(int(x) for x in expected_reserved_positions):
+            raise RollChangeError(
+                f"🚨 Post-commit reserved rolls mismatch: expected {sorted(expected_reserved_positions)}, got {sorted(reserved_set)}"
+            )
+
     if fill_all:
-        expected_seq = set(range(1, len(roster) + 1))
-        if set(seen_rolls.keys()) != expected_seq or len(roster) != sum(len(v) for v in seen_rolls.values()):
-            raise RollChangeError("🚨 Post-commit compact sequence 01..N verification failed.")
+        expected_slots: list[int] = []
+        pos = 1
+        while len(expected_slots) < len(roster):
+            if pos not in reserved_set:
+                expected_slots.append(pos)
+            pos += 1
+        if set(seen_rolls.keys()) != set(expected_slots) or len(roster) != sum(len(v) for v in seen_rolls.values()):
+            raise RollChangeError("🚨 Post-commit compact non-reserved sequence verification failed.")
 
 
 async def _commit_via_session(
@@ -936,6 +1327,9 @@ async def _commit_via_session(
     mode: str,
     fill_all: bool,
     specs: list[dict[str, Any]],
+    shift_reservations: list[dict[str, Any]],
+    new_reservations: list[dict[str, Any]],
+    expected_reserved_positions: list[int] | None,
     preview_token: str,
     summary: dict[str, Any],
 ) -> bool:
@@ -965,30 +1359,69 @@ async def _commit_via_session(
                             }},
                             session=session,
                         )
-                await _verify_post_commit_invariants(
-                    db, major=major, semester=semester, specs=specs, fill_all=fill_all, session=session
-                )
-                if specs:
-                    await db.student_roll_audit.insert_many(
-                        [
+                reserved_col = getattr(db, "reserved_rolls", None)
+                if reserved_col is not None:
+                    for op in shift_reservations:
+                        await reserved_col.update_one(
+                            {"_id": op["reservation_id"], "batch_id": {"$ne": batch_id}},
                             {
-                                "action": spec["change_source"],
-                                "request_id": spec["request_id"],
-                                "major": major,
-                                "semester": semester,
-                                "academic_year": academic_year,
-                                "student_tg_id": spec["student_tg_id"],
-                                "student_name": spec["student_name"],
-                                "old_roll_no": spec["old_roll_no"],
-                                "new_roll_no": spec["new_roll_no"],
-                                "finalization_batch_id": batch_id,
-                                "finalized_by": actor_id,
-                                "timestamp": now_mm,
-                            }
-                            for spec in specs
-                        ],
-                        session=session,
-                    )
+                                "$set": {
+                                    "roll_number": op["new_roll"],
+                                    "roll_number_str": op["new_roll_str"],
+                                    "updated_at": now,
+                                    "updated_at_mm": now_mm,
+                                    "batch_id": batch_id,
+                                },
+                                "$push": {"position_history": op["history_entry"]},
+                            },
+                            session=session,
+                        )
+                    for rdoc in new_reservations:
+                        await reserved_col.insert_one(rdoc, session=session)
+
+                await _verify_post_commit_invariants(
+                    db,
+                    major=major,
+                    semester=semester,
+                    academic_year=academic_year,
+                    specs=specs,
+                    fill_all=fill_all,
+                    mode=mode,
+                    expected_reserved_positions=expected_reserved_positions,
+                    session=session,
+                )
+                audit_rows = [
+                    {
+                        "action": spec["change_source"],
+                        "request_id": spec["request_id"],
+                        "major": major,
+                        "semester": semester,
+                        "academic_year": academic_year,
+                        "student_tg_id": spec["student_tg_id"],
+                        "student_name": spec["student_name"],
+                        "old_roll_no": spec["old_roll_no"],
+                        "new_roll_no": spec["new_roll_no"],
+                        "finalization_batch_id": batch_id,
+                        "finalized_by": actor_id,
+                        "timestamp": now_mm,
+                    }
+                    for spec in specs
+                ]
+                for rdoc in new_reservations:
+                    audit_rows.append({
+                        "action": "roll_reserved",
+                        "major": major,
+                        "semester": semester,
+                        "academic_year": academic_year,
+                        "roll_number": rdoc["roll_number"],
+                        "new_roll_no": rdoc["roll_number_str"],
+                        "reservation_id": rdoc["_id"],
+                        "finalization_batch_id": batch_id,
+                        "finalized_by": actor_id,
+                        "timestamp": now_mm,
+                    })
+                if audit_rows:
+                    await db.student_roll_audit.insert_many(audit_rows, session=session)
                 await db.roll_operation_previews.update_one(
                     {"_id": preview_token},
                     {"$set": {"status": "applied", "applied_at": now, "batch_id": batch_id, "result": summary}},
@@ -1009,10 +1442,14 @@ async def _apply_journal_batch(db, batch_doc: dict[str, Any]) -> None:
     semester = int(batch_doc["semester"])
     academic_year = str(batch_doc["academic_year"])
     actor_id = int(batch_doc["actor_id"])
+    mode = str(batch_doc.get("mode") or "")
     fill_all = bool(batch_doc.get("fill_all"))
     now = _as_utc(batch_doc.get("created_at")) or utc_now()
     now_mm = str(batch_doc.get("created_at_mm") or get_mm_now_str())
     specs = list(batch_doc.get("plan") or [])
+    shift_reservations = list(batch_doc.get("shift_reservations") or [])
+    new_reservations = list(batch_doc.get("new_reservations") or [])
+    expected_reserved_positions = batch_doc.get("expected_reserved_positions")
 
     for spec in specs:
         await db.student_info.update_one(
@@ -1031,27 +1468,74 @@ async def _apply_journal_batch(db, batch_doc: dict[str, Any]) -> None:
                 }},
             )
 
-    await _verify_post_commit_invariants(db, major=major, semester=semester, specs=specs, fill_all=fill_all)
-
-    if specs:
-        try:
-            await db.student_roll_audit.insert_many([
+    reserved_col = getattr(db, "reserved_rolls", None)
+    if reserved_col is not None:
+        for op in shift_reservations:
+            await reserved_col.update_one(
+                {"_id": op["reservation_id"], "batch_id": {"$ne": batch_id}},
                 {
-                    "action": spec["change_source"],
-                    "request_id": spec.get("request_id"),
-                    "major": major,
-                    "semester": semester,
-                    "academic_year": academic_year,
-                    "student_tg_id": spec.get("student_tg_id"),
-                    "student_name": spec.get("student_name"),
-                    "old_roll_no": spec.get("old_roll_no"),
-                    "new_roll_no": spec.get("new_roll_no"),
-                    "finalization_batch_id": batch_id,
-                    "finalized_by": actor_id,
-                    "timestamp": now_mm,
-                }
-                for spec in specs
-            ])
+                    "$set": {
+                        "roll_number": op["new_roll"],
+                        "roll_number_str": op["new_roll_str"],
+                        "updated_at": now,
+                        "updated_at_mm": now_mm,
+                        "batch_id": batch_id,
+                    },
+                    "$push": {"position_history": op["history_entry"]},
+                },
+            )
+        for rdoc in new_reservations:
+            existing_res = await reserved_col.find_one({"_id": rdoc["_id"]})
+            if existing_res is None:
+                try:
+                    await reserved_col.insert_one(rdoc)
+                except DuplicateKeyError:
+                    pass
+
+    await _verify_post_commit_invariants(
+        db,
+        major=major,
+        semester=semester,
+        academic_year=academic_year,
+        specs=specs,
+        fill_all=fill_all,
+        mode=mode,
+        expected_reserved_positions=expected_reserved_positions,
+    )
+
+    audit_rows = [
+        {
+            "action": spec["change_source"],
+            "request_id": spec.get("request_id"),
+            "major": major,
+            "semester": semester,
+            "academic_year": academic_year,
+            "student_tg_id": spec.get("student_tg_id"),
+            "student_name": spec.get("student_name"),
+            "old_roll_no": spec.get("old_roll_no"),
+            "new_roll_no": spec.get("new_roll_no"),
+            "finalization_batch_id": batch_id,
+            "finalized_by": actor_id,
+            "timestamp": now_mm,
+        }
+        for spec in specs
+    ]
+    for rdoc in new_reservations:
+        audit_rows.append({
+            "action": "roll_reserved",
+            "major": major,
+            "semester": semester,
+            "academic_year": academic_year,
+            "roll_number": rdoc["roll_number"],
+            "new_roll_no": rdoc["roll_number_str"],
+            "reservation_id": rdoc["_id"],
+            "finalization_batch_id": batch_id,
+            "finalized_by": actor_id,
+            "timestamp": now_mm,
+        })
+    if audit_rows:
+        try:
+            await db.student_roll_audit.insert_many(audit_rows)
         except Exception:
             logger.exception("Roll audit insert failed for batch %s", batch_id)
 
@@ -1103,15 +1587,24 @@ async def commit_roll_preview(
         if latest_preview and latest_preview.get("status") == "applied" and isinstance(latest_preview.get("result"), dict):
             return {**latest_preview["result"], "deduplicated": True}
 
-        fresh_proj = await build_roll_projection(
-            db,
-            major=major,
-            semester=semester,
-            academic_year=academic_year,
-            mode=mode,
-            selected_gaps=None if fill_all else selected_gaps,
-            fill_all=fill_all,
-        )
+        if mode == "unfill":
+            fresh_proj = await build_unfill_projection(
+                db,
+                major=major,
+                semester=semester,
+                academic_year=academic_year,
+                requested_gaps=selected_gaps,
+            )
+        else:
+            fresh_proj = await build_roll_projection(
+                db,
+                major=major,
+                semester=semester,
+                academic_year=academic_year,
+                mode=mode,
+                selected_gaps=None if fill_all else selected_gaps,
+                fill_all=fill_all,
+            )
         if fresh_proj["snapshot_hash"] != preview.get("snapshot_hash"):
             await db.roll_operation_previews.update_one({"_id": token}, {"$set": {"status": "stale"}})
             raise RollChangeError(
@@ -1138,8 +1631,26 @@ async def commit_roll_preview(
             now_mm=now_mm,
             mode=mode,
         )
+        shift_reservations: list[dict[str, Any]] = []
+        new_reservations: list[dict[str, Any]] = []
+        expected_reserved_positions: list[int] | None = None
+        if mode == "unfill":
+            shift_reservations, new_reservations = _build_unfill_reservation_ops(
+                fresh_proj,
+                major=major,
+                semester=semester,
+                academic_year=academic_year,
+                actor_id=actor_id,
+                actor_username=actor_username,
+                batch_id=batch_id,
+                now=now,
+                now_mm=now_mm,
+            )
+            expected_reserved_positions = list(fresh_proj["final_reserved_positions"])
+
         notifications = [
             {
+                "student_record_id": s["student_record_id"],
                 "student_tg_id": s["student_tg_id"],
                 "student_name": s["student_name"],
                 "old_roll_no": s["old_roll_no"],
@@ -1158,6 +1669,12 @@ async def commit_roll_preview(
             "planned_count": len(specs),
             "fill_all": fill_all,
             "applied_gaps": list(fresh_proj["applied_gaps"]),
+            "new_reservations": list(fresh_proj.get("new_reservations") or []),
+            "reserved_rolls": (
+                list(fresh_proj["final_reserved_positions"])
+                if mode == "unfill"
+                else list(fresh_proj.get("reserved_rolls") or [])
+            ),
             "notifications": notifications,
             "deduplicated": False,
         }
@@ -1174,6 +1691,9 @@ async def commit_roll_preview(
             mode=mode,
             fill_all=fill_all,
             specs=specs,
+            shift_reservations=shift_reservations,
+            new_reservations=new_reservations,
+            expected_reserved_positions=expected_reserved_positions,
             preview_token=token,
             summary=summary,
         )
@@ -1188,6 +1708,9 @@ async def commit_roll_preview(
                 "fill_all": fill_all,
                 "selected_gaps": list(fresh_proj["applied_gaps"]),
                 "plan": specs,
+                "shift_reservations": shift_reservations,
+                "new_reservations": new_reservations,
+                "expected_reserved_positions": expected_reserved_positions,
                 "status": "applying",
                 "created_at": now,
                 "created_at_mm": now_mm,
@@ -1225,6 +1748,112 @@ async def recover_interrupted_roll_batches(major: str | None = None) -> dict[str
             logger.exception("Failed to recover roll commit batch %s", batch_doc.get("_id"))
             failed += 1
     return {"checked": len(batches), "recovered": recovered, "failed": failed}
+
+
+async def upsert_notification_outbox(
+    db,
+    *,
+    batch_id: str,
+    major: str,
+    semester: int,
+    mode: str,
+    notifications: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Create or load idempotent outbox records for affected students in a committed batch."""
+    now = utc_now()
+    now_mm = get_mm_now_str()
+    outbox_col = getattr(db, "roll_notification_outbox", None) if db is not None else None
+    entries: list[dict[str, Any]] = []
+
+    for item in notifications:
+        target_key = item.get("student_record_id") or item.get("student_tg_id") or uuid.uuid4().hex
+        outbox_id = f"{batch_id}:{target_key}"
+        if outbox_col is not None:
+            existing = await outbox_col.find_one({"_id": outbox_id})
+            if existing is not None:
+                entries.append(existing)
+                continue
+
+        doc = {
+            "_id": outbox_id,
+            "batch_id": batch_id,
+            "major": major,
+            "semester": semester,
+            "mode": mode,
+            "student_record_id": item.get("student_record_id"),
+            "student_tg_id": item.get("student_tg_id"),
+            "student_name": item.get("student_name") or "Unknown",
+            "old_roll_no": item.get("old_roll_no"),
+            "new_roll_no": item.get("new_roll_no"),
+            "status": "pending",
+            "attempts": 0,
+            "last_error": None,
+            "created_at": now,
+            "created_at_mm": now_mm,
+            "updated_at": now,
+        }
+        if outbox_col is not None:
+            try:
+                await outbox_col.insert_one(doc)
+            except DuplicateKeyError:
+                existing = await outbox_col.find_one({"_id": outbox_id})
+                if existing is not None:
+                    entries.append(existing)
+                    continue
+        entries.append(doc)
+    return entries
+
+
+async def mark_notification_outbox_status(
+    db,
+    outbox_id: str,
+    *,
+    status: str,
+    error: str | None = None,
+) -> None:
+    if db is None:
+        return
+    outbox_col = getattr(db, "roll_notification_outbox", None)
+    if outbox_col is None:
+        return
+    now = utc_now()
+    set_fields: dict[str, Any] = {
+        "status": status,
+        "last_error": error,
+        "updated_at": now,
+        "updated_at_mm": get_mm_now_str(),
+    }
+    if status == "sent":
+        set_fields["sent_at"] = now
+    try:
+        await outbox_col.update_one(
+            {"_id": outbox_id},
+            {"$set": set_fields, "$inc": {"attempts": 1}},
+        )
+    except Exception:
+        logger.warning("Could not update notification outbox %s", outbox_id)
+
+
+async def record_notification_delivery(
+    db,
+    batch_id: str,
+    *,
+    summary: dict[str, Any],
+    failures: list[dict[str, Any]],
+) -> None:
+    if db is None:
+        return
+    try:
+        await db.roll_commit_batches.update_one(
+            {"_id": batch_id},
+            {"$set": {
+                "notification_summary": summary,
+                "notification_failures": failures,
+                "notifications_updated_at": utc_now(),
+            }},
+        )
+    except Exception:
+        logger.warning("Could not store notification summary for roll batch %s", batch_id)
 
 
 async def record_notification_failures(db, batch_id: str, failures: list[dict[str, Any]]) -> None:
