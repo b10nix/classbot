@@ -207,6 +207,11 @@ async def check_roll_change_eligibility(
 ) -> dict[str, Any]:
     """Load the student and validate window, one-time quota, request status and target roll."""
     student, major, db = await get_registered_student(user_id)
+    if student.get("status") == "transferred":
+        raise RollChangeError(
+            "⛔ သင့် Student Record ကို Transferred/Dropout အဖြစ် သတ်မှတ်ထားသောကြောင့် "
+            "Roll Change တင်ခွင့်မရှိပါ။"
+        )
     await ensure_roll_change_indexes(db)
 
     settings = await db.academic_settings.find_one({"major": major})
@@ -665,7 +670,13 @@ async def finalize_roll_change_requests(major_raw: str, admin_id: int) -> dict[s
     if not staged:
         raise RollChangeError("📭 Finalize လုပ်ရန် EC Approved Roll Change မရှိသေးပါ။")
 
-    students = await db.student_info.find(build_major_filter(major)).to_list(length=None)
+    raw_students = await db.student_info.find(build_major_filter(major)).to_list(length=None)
+    students = [
+        row for row in raw_students
+        if row.get("status") != "transferred"
+        and _document_major(row) == major
+        and _record_semester(row) in (None, semester)
+    ]
     student_by_id = {str(row.get("_id")): row for row in students}
     staged_by_student: dict[str, dict[str, Any]] = {}
     missing_students: list[str] = []

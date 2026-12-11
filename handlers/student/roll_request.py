@@ -27,6 +27,20 @@ from services.roll_change_service import (
 from services.roll_number_service import normalize_roll_input, parse_roll_number, RollNumberError
 from services.finance_service import build_major_filter
 from services.major_service import get_user_major, is_major_authorized, normalize_major
+from services.roll_mapping_service import (
+    build_roll_projection,
+    commit_roll_preview,
+    create_roll_preview,
+    format_roll_label,
+    get_major_term_context,
+    _as_utc,
+    utc_now,
+)
+from handlers.student.roll_preroll import (
+    format_change_lines,
+    notify_roll_changes,
+    send_chunked_html,
+)
 from utils.auth import is_super_admin
 
 logger = logging.getLogger(__name__)
@@ -588,7 +602,7 @@ async def roll_status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def roll_finalize_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Finalize all EC-approved roll changes for a major in one preflighted batch."""
+    """Preflight, preview (with optional gap-fill), and commit staged roll changes."""
     message = update.effective_message
     user = update.effective_user
     chat = update.effective_chat
@@ -604,39 +618,258 @@ async def roll_finalize_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if len(args) != 1:
         await message.reply_text("အသုံးပြုပုံ: `/rollfinalize ceit` (Roll Change Window ပိတ်ပြီးမှ အသုံးပြုပါ။)")
         return
+
+    major = normalize_major(args[0])
+    if not major:
+        await message.reply_text("⚠️ Major code မမှန်ပါ။")
+        return
+    db = get_db(major=major)
+    if db is None:
+        await message.reply_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
+        return
+
     try:
-        result = await finalize_roll_change_requests(args[0], user.id)
+        major, semester, academic_year, settings = await get_major_term_context(db, major)
     except RollChangeError as exc:
         await message.reply_text(str(exc), parse_mode=ParseMode.HTML)
         return
-    await message.reply_text(
-        "✅ <b>ROLL CHANGE FINALIZATION SUCCESS</b>\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"🏛 Major: <b>{html.escape(result['major'].upper())}</b>\n"
-        f"📚 Semester: <b>{result['semester']}</b> ({html.escape(result['academic_year'])})\n"
-        f"👥 Roll ပြောင်းပြီး Student: <b>{result['count']}</b> ဦး\n"
-        f"🆔 Batch: <code>{html.escape(result['batch_id'])}</code>\n\n"
-        "Student Records အားလုံးကို Update လုပ်ပြီးပါပြီ။ Roll အသစ်တွေ အသက်ဝင်ပါပြီ။",
-        parse_mode=ParseMode.HTML,
+
+    window = settings.get("roll_change_window") or {}
+    closes_at = _as_utc(window.get("closes_at"))
+    if window.get("active") and (closes_at is None or utc_now() < closes_at):
+        await message.reply_text(
+            f"🔒 Roll Change Window မပိတ်သေးပါ။ အရင် <code>/rollwindow {major} close</code> လုပ်ပါ။",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    proj = await build_roll_projection(
+        db, major=major, semester=semester, academic_year=academic_year, mode="finalize_as_is"
     )
-    for item in result.get("notifications", []):
-        student_id = item.get("student_tg_id")
-        if not student_id:
-            continue
+    if proj["pending_requests"]:
+        await message.reply_text(
+            f"⏳ EC Approval စောင့်ဆိုင်းနေသော Pending Request <b>{len(proj['pending_requests'])}</b> ခု ရှိနေသေးပါသည်။\n"
+            f"<code>/rollstatus {major}</code> သို့မဟုတ် <code>/preroll {major}</code> ဖြင့် အရင်စစ်ဆေးပါ။",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if proj["conflicts"]:
+        conflict_lines = []
+        for conf in proj["conflicts"][:15]:
+            owners_txt = " / ".join(
+                f"{html.escape(str(o['student'].get('name') or '?'))} ({html.escape(format_roll_label(o['student']))})"
+                for o in conf["owners"]
+            )
+            conflict_lines.append(f"• Roll <code>{conf['roll_number']:02d}</code>: {owners_txt}")
+        await message.reply_text(
+            f"🔴 <b>Roll Finalization Blocked — Duplicate Target Rolls ({len(proj['conflicts'])})</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            + "\n".join(conflict_lines)
+            + f"\n\n👉 <code>/preroll {major}</code> ကို ဖွင့်ပြီး Conflict များကို အရင်ရှင်းလင်းပါ။",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if not proj["plan_items"] and not proj["detected_gaps"]:
+        await message.reply_text("📭 Finalize လုပ်ရန် Staged Roll Change သို့မဟုတ် ဖြည့်ရန် Gap မရှိသေးပါ။")
+        return
+
+    try:
+        preview_doc, proj = await create_roll_preview(
+            db,
+            actor_id=user.id,
+            major=major,
+            semester=semester,
+            academic_year=academic_year,
+            mode="finalize_as_is",
+        )
+    except RollChangeError as exc:
+        await message.reply_text(str(exc), parse_mode=ParseMode.HTML)
+        return
+
+    gaps = proj["detected_gaps"]
+    gap_summary = ", ".join(f"{g:02d}" for g in gaps[:20]) if gaps else "မရှိပါ"
+    if len(gaps) > 20:
+        gap_summary += f" ... (+{len(gaps) - 20})"
+
+    exp = proj["expected_count"]
+    exp_label = str(exp) if exp is not None else "မသတ်မှတ်ရသေး (/list)"
+    visible = proj["visible_changes"]
+    header = (
+        f"📋 <b>[{html.escape(major.upper())}] ROLL FINALIZE PREVIEW</b>\n"
+        f"📚 Semester {semester} ({html.escape(academic_year)})\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"👥 Active Students: <b>{proj['active_count']}</b> | `/list` Expected: <b>{html.escape(exp_label)}</b>\n"
+        f"🔁 Changed Rolls: <b>{len(visible)}</b> | Staged Requests: <b>{len(proj['staged_requests'])}</b>\n"
+        f"🕳️ Gap detected: <code>{html.escape(gap_summary)}</code>\n"
+        f"🎫 Token: <code>{html.escape(preview_doc['token'])}</code>"
+    )
+
+    buttons: list[list[InlineKeyboardButton]] = []
+    if proj["plan_items"]:
+        buttons.append([InlineKeyboardButton("✅ Finalize As-Is (ဒီတိုင်းထားမယ်)", callback_data=f"rollfin:ok:{preview_doc['token']}")])
+    if gaps:
+        buttons.append([InlineKeyboardButton("🔢 Finalize + Fill Gaps (Roll လွတ်တွေပါ ဖြည့်မယ်)", callback_data=f"rollfin:gs:{major}")])
+    buttons.append([InlineKeyboardButton("❌ Cancel", callback_data=f"rollfin:c:{preview_doc['token']}")])
+
+    await send_chunked_html(
+        message,
+        header,
+        format_change_lines(visible) if visible else ["<i>(Roll نံပါတ် ပြောင်းလဲမှု မရှိပါ)</i>"],
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
+
+
+async def roll_finalize_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /rollfinalize confirmation, gap-fill verification, and cancellation callbacks."""
+    query = update.callback_query
+    user = update.effective_user
+    if query is None or user is None:
+        return
+    if not is_super_admin(user.id):
+        await query.answer("⛔ Super Admin သာ လုပ်ဆောင်နိုင်ပါတယ်။", show_alert=True)
+        return
+
+    parts = (query.data or "").split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    arg = parts[2] if len(parts) > 2 else ""
+
+    await query.answer()
+
+    if action == "c":
+        db = get_db()
+        if db is not None and arg:
+            await db.roll_operation_previews.update_one(
+                {"_id": arg, "actor_id": user.id, "status": "pending"},
+                {"$set": {"status": "cancelled"}},
+            )
+        await query.edit_message_text("🚫 `/rollfinalize` ကို ပယ်ဖျက်လိုက်ပါပြီ။")
+        return
+
+    if action == "gs":
+        major = normalize_major(arg)
+        if not major:
+            await query.edit_message_text("⚠️ Major code မမှန်ပါ။")
+            return
+        db = get_db(major=major)
+        if db is None:
+            await query.edit_message_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
+            return
         try:
-            await context.bot.send_message(
-                chat_id=int(student_id),
-                text=(
-                    "🎉 <b>သင့် Roll Change အသက်ဝင်ပါပြီ။</b>\n"
-                    f"Major: <b>{html.escape(result['major'].upper())}</b>\n"
-                    f"Old Roll: <code>{html.escape(str(item.get('old_roll_no') or '?'))}</code>\n"
-                    f"New Roll: <code>{html.escape(str(item.get('new_roll_no') or '?'))}</code>\n\n"
-                    "ယခုမှစပြီး Roll အသစ်ကို အသုံးပြုနိုင်ပါပြီ။"
-                ),
+            major, semester, academic_year, _ = await get_major_term_context(db, major)
+        except RollChangeError as exc:
+            await query.edit_message_text(str(exc), parse_mode=ParseMode.HTML)
+            return
+
+        proj = await build_roll_projection(
+            db, major=major, semester=semester, academic_year=academic_year, mode="finalize_fill_gaps", fill_all=True
+        )
+        if proj["fill_all_blocked_reason"]:
+            await query.edit_message_text(
+                f"🚫 <b>Finalize + Fill Gaps ကို ပိတ်ထားပါသည်။</b>\n\n{proj['fill_all_blocked_reason']}\n\n"
+                "👉 <code>/preroll</code> သို့မဟုတ် <code>/list</code> ကို အရင်စစ်ပါ၊ သို့မဟုတ် <code>/rollfinalize "
+                + html.escape(major)
+                + "</code> မှ Finalize As-Is ကို သုံးပါ။",
                 parse_mode=ParseMode.HTML,
             )
-        except TelegramError as exc:
-            logger.warning("Could not notify student %s after roll finalization: %s", student_id, exc)
+            return
+
+        gaps_txt = ", ".join(f"{g:02d}" for g in proj["detected_gaps"])
+        await query.edit_message_text(
+            f"⚠️ <b>ROSTER COMPLETENESS CONFIRMATION (Finalize + Fill Gaps)</b>\n\n"
+            f"`/list` Expected Count (<b>{proj['expected_count']}</b>) နှင့် Active Registered (<b>{proj['active_count']}</b>) ကိုက်ညီပါသည်။\n"
+            f"ပိတ်သိမ်းမည့် Gaps: <code>{html.escape(gaps_txt)}</code>\n\n"
+            "ကျောင်းသားအားလုံး Register စုံလင်ပြီး ဤ Gap များကို Compact လုပ်မည်ဖြစ်ကြောင်း အတည်ပြုပါသလား?",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ Roster စုံလင်ကြောင်း အတည်ပြုပြီး Gap-Fill Preview ကြည့်မယ်", callback_data=f"rollfin:gv:{major}")],
+                [InlineKeyboardButton("❌ Cancel", callback_data="rollfin:c:")],
+            ]),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if action == "gv":
+        major = normalize_major(arg)
+        if not major:
+            await query.edit_message_text("⚠️ Major code မမှန်ပါ။")
+            return
+        db = get_db(major=major)
+        if db is None:
+            await query.edit_message_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
+            return
+        try:
+            major, semester, academic_year, _ = await get_major_term_context(db, major)
+            preview_doc, proj = await create_roll_preview(
+                db,
+                actor_id=user.id,
+                major=major,
+                semester=semester,
+                academic_year=academic_year,
+                mode="finalize_fill_gaps",
+                fill_all=True,
+                roster_verified=True,
+            )
+        except RollChangeError as exc:
+            await query.edit_message_text(str(exc), parse_mode=ParseMode.HTML)
+            return
+
+        gaps_txt = ", ".join(f"{g:02d}" for g in proj["applied_gaps"])
+        header = (
+            f"🔢 <b>[{html.escape(major.upper())}] FINALIZE + FILL GAPS PREVIEW</b> (Sem {semester})\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"🕳️ Closing Gaps: <code>{html.escape(gaps_txt)}</code>\n"
+            f"👥 Total Changed Rolls: <b>{len(proj['visible_changes'])}</b> ဦး\n"
+            f"🎫 Token: <code>{html.escape(preview_doc['token'])}</code>"
+        )
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ Confirm Finalize + Fill Gaps", callback_data=f"rollfin:ok:{preview_doc['token']}")],
+            [InlineKeyboardButton("❌ Cancel", callback_data=f"rollfin:c:{preview_doc['token']}")],
+        ])
+        await send_chunked_html(query.message, header, format_change_lines(proj["visible_changes"]), reply_markup=kb)
+        return
+
+    if action == "ok":
+        db = get_db()
+        if db is None:
+            await query.edit_message_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
+            return
+        preview = await db.roll_operation_previews.find_one({"_id": arg})
+        if preview and preview.get("major"):
+            db = get_db(major=preview["major"]) or db
+        try:
+            result = await commit_roll_preview(db, token=arg, actor_id=user.id, actor_username=user.username or "")
+        except RollChangeError as exc:
+            await query.edit_message_text(str(exc), parse_mode=ParseMode.HTML)
+            return
+
+        if result.get("deduplicated"):
+            await query.edit_message_text(
+                f"ℹ️ ဤ Roll Finalize Batch (<code>{html.escape(result['batch_id'])}</code>) ကို Commit လုပ်ပြီးသားဖြစ်ပါသည်။",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        failures = await notify_roll_changes(
+            context.bot,
+            db,
+            batch_id=result["batch_id"],
+            major=result["major"],
+            semester=result["semester"],
+            notifications=result.get("notifications") or [],
+        )
+        fail_note = f"\n⚠️ DM Notification မရသူ: <b>{len(failures)}</b> ဦး" if failures else ""
+        await query.edit_message_text(
+            "✅ <b>ROLL CHANGE FINALIZATION SUCCESS</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"🏛 Major: <b>{html.escape(result['major'].upper())}</b>\n"
+            f"📚 Semester: <b>{result['semester']}</b> ({html.escape(result['academic_year'])})\n"
+            f"👥 Roll ပြောင်းပြီး Student: <b>{result['count']}</b> ဦး\n"
+            f"🆔 Batch: <code>{html.escape(result['batch_id'])}</code>\n\n"
+            "Student Records အားလုံးကို Update လုပ်ပြီးပါပြီ။ Roll အသစ်တွေ အသက်ဝင်ပါပြီ။"
+            + fail_note,
+            parse_mode=ParseMode.HTML,
+        )
 
 
 async def roll_window_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):

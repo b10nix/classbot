@@ -270,7 +270,7 @@ async def _show_list_report(update, context, major: str, db, settings: dict, exp
     active_semester = _semester_key(settings.get("current_semester"))
     students = [
         student for student in raw_students
-        if _student_matches_semester(student, active_semester)
+        if student.get("status") != "transferred" and _student_matches_semester(student, active_semester)
     ]
 
     records_by_roll: dict[int, list[dict]] = {}

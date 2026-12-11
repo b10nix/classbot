@@ -19,6 +19,7 @@ logger.info(f"🟢 Loaded Super Admins: {os.getenv('SUPER_ADMINS')}")
 from database.db import connect_db, close_db
 from services.finance_service import recover_pending_transfers
 from services.major_service import ensure_multi_major_migration
+from services.roll_mapping_service import recover_interrupted_roll_batches
 
 # 📌 Background Jobs အတွက် Imports
 from handlers.academic.academic import tasks_reminder_job, class_reminder_job
@@ -42,6 +43,9 @@ async def on_startup(application):
     recovery_summary = await recover_pending_transfers()
     if recovery_summary.get("checked"):
         logger.info("Pending transfer recovery summary: %s", recovery_summary)
+    roll_recovery = await recover_interrupted_roll_batches()
+    if roll_recovery.get("checked"):
+        logger.info("Interrupted roll batch recovery summary: %s", roll_recovery)
 
 
 async def on_shutdown(application):

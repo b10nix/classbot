@@ -23,7 +23,12 @@ from handlers.student.roll_change import force_roll_cmd
 from handlers.student.roll_request import (
     roll_start, roll_receive_new_number, roll_confirm_callback, roll_cancel,
     roll_approval_callback, roll_window_cmd, roll_status_cmd, roll_finalize_cmd,
+    roll_finalize_callback,
     roll_request_cleanup_job, ROLL_INPUT, ROLL_CONFIRM,
+)
+from handlers.student.roll_preroll import (
+    build_preroll_conversation,
+    build_rollfill_conversation,
 )
 
 # 📌 Fund & Reports Imports
@@ -324,6 +329,8 @@ def register_all_handlers(app):
         persistent=False,
     )
     app.add_handler(student_roll_conv)
+    app.add_handler(build_preroll_conversation())
+    app.add_handler(build_rollfill_conversation())
 
     skip_conv = ConversationHandler(
         entry_points=[CommandHandler('skip', skip_start)],
@@ -369,6 +376,7 @@ def register_all_handlers(app):
     app.add_handler(CommandHandler("rollwindow", roll_window_cmd))
     app.add_handler(CommandHandler("rollstatus", roll_status_cmd))
     app.add_handler(CommandHandler("rollfinalize", roll_finalize_cmd))
+    app.add_handler(CallbackQueryHandler(roll_finalize_callback, pattern=r"^rollfin:"))
     app.add_handler(CallbackQueryHandler(roll_approval_callback, pattern=r"^rolla:"))
     app.add_handler(CommandHandler("addec", addec_cmd))
     app.add_handler(CommandHandler("delec", delec_cmd))

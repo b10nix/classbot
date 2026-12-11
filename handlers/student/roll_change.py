@@ -72,9 +72,11 @@ def _document_semester(student: dict) -> int | None:
 
 
 def _matches_semester(student: dict, semester: int) -> bool:
-    """Unknown legacy numeric records are considered current; known old semesters are not."""
+    """Only active students occupying the exact target semester block a duplicate roll."""
+    if student.get("status") == "transferred":
+        return False
     record_semester = _document_semester(student)
-    return record_semester is None or record_semester == int(semester)
+    return record_semester == int(semester)
 
 
 def _history_has_roll(student: dict, semester: int, roll_number: int) -> bool:
@@ -288,6 +290,11 @@ async def force_roll_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             candidate for candidate in matches
             if str(candidate.get("tg_id") or candidate.get("user_id") or "") == str(target_tg_id)
         ]
+    else:
+        matches = [
+            candidate for candidate in matches
+            if candidate.get("status") != "transferred"
+        ]
 
     if not matches:
         hint = (
@@ -319,18 +326,19 @@ async def force_roll_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     student = matches[0]
 
-    # Only a record already occupying the target semester can block the new
-    # roll. The same numeric roll in a previous semester is not a duplicate.
+    # Only an active record already occupying the target semester can block the
+    # new roll. The same numeric roll in a previous semester is not a duplicate.
     new_roll_regex = re.compile(rf"(?:^|-)0*{new_number}$", re.IGNORECASE)
     duplicate_query = {
         "$and": [
             major_filter,
             {"_id": {"$ne": student["_id"]}},
+            {"current_semester": semester},
+            {"status": {"$ne": "transferred"}},
             {"$or": [
                 {"roll_number": new_number},
                 {"roll_number_str": new_roll_regex},
                 {"roll_no": new_roll_regex},
-                {"legacy_roll_no": new_roll_regex},
             ]},
         ]
     }

@@ -55,9 +55,11 @@ Every command below is verified against [register.py](file:///c:/Users/ASUS/Docu
 |---|---|---|---|
 | `/roll` | `/roll` | Student (DM) | Request a semester roll-number change while the Major's roll-change window is open; sends approval buttons to Major ECs. |
 | `/rollstatus` | `/rollstatus [major]` | Major EC / Super Admin (DM) | View applied, EC-pending, EC-approved/staged, and remaining roll changes for the active semester. |
-| `/forceroll` | `/forceroll <old_roll> <new_roll>` or `/forceroll <major> <old_roll> <new_roll> [source_sem] [tg_id]` | Major EC / Super Admin (DM) | Force-update a student's roll number into the active semester (Major-scoped for ECs). |
+| `/preroll` | `/preroll [major]` | Major EC / Super Admin (DM) | Pre-finalization staging dashboard: inspect conflicts/staged/pending/unchanged students, stage single or `old:new` / `tg_id:new` batch roll edits, and soft-mark transferred students. |
+| `/forceroll` | `/forceroll <old_roll> <new_roll>` or `/forceroll <major> <old_roll> <new_roll> [source_sem] [tg_id]` | Major EC / Super Admin (DM) | Force-update a student's roll number into the active semester (Major-scoped for ECs; duplicate checks scoped to target semester). |
 | `/rollwindow` | `/rollwindow <major> open [days]` or `/rollwindow <major> close` | Super Admin | Open (default 14 days) or close the student roll-change request window for a Major. |
-| `/rollfinalize` | `/rollfinalize <major>` | Super Admin (DM) | Finalize all EC-approved roll changes for a Major in one preflighted batch after the window closes, and notify students. |
+| `/rollfinalize` | `/rollfinalize <major>` | Super Admin (DM) | Preflight conflicts, preview all staged roll changes (`Old → New`) with optional gap-fill confirmation, commit atomically, and DM affected students. |
+| `/rollfill` | `/rollfill [major]` | Major EC / Super Admin (DM) | Detect empty roll gaps after finalization, verify `/list` roster completeness for full fill or accept manual gap numbers (`4 18`), preview shifts, and commit safely. |
 | `/reconcilerolls` | `/reconcilerolls [apply]` | Super Admin | Run a dry-run roll/major reconciliation report; pass `apply` to execute reviewed fixes. |
 
 ### 🎓 Academic, Timetable & Attendance
