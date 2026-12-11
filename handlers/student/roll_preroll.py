@@ -28,10 +28,13 @@ from services.roll_mapping_service import (
     create_roll_preview,
     format_roll_label,
     get_major_term_context,
+    mark_notification_outbox_status,
     mark_student_transferred,
+    record_notification_delivery,
     record_notification_failures,
     stage_batch_rolls,
     stage_manual_roll,
+    upsert_notification_outbox,
 )
 from utils.auth import is_super_admin
 
@@ -97,6 +100,120 @@ async def send_chunked_html(
         await target_message.reply_text(chunk_text, reply_markup=kb, parse_mode=ParseMode.HTML)
 
 
+def _build_roll_notification_text(
+    *,
+    major: str,
+    semester: int,
+    old_roll: str,
+    new_roll: str,
+    mode: str,
+) -> str:
+    safe_major = html.escape(major.upper())
+    safe_old = html.escape(str(old_roll or "?"))
+    safe_new = html.escape(str(new_roll or "?"))
+    if mode == "unfill":
+        return (
+            "<b>Roll Number Update</b>\n\n"
+            "သင့်ရဲ့ Roll Number ကို Semester စာရင်းပြင်ဆင်မှုကြောင့် ပြောင်းလဲထားပါတယ်။\n\n"
+            f"• Major: <b>{safe_major}</b>\n"
+            f"• Semester: <b>{semester}</b>\n"
+            f"• Previous Roll: <code>{safe_old}</code>\n"
+            f"• New Roll: <code>{safe_new}</code>\n\n"
+            "ယခု Roll Number အသစ်ကိုသာ အသုံးပြုပေးပါ။\n\n"
+            "ဤပြောင်းလဲမှုသည် ကျောင်းသားစာရင်းရှိ သတ်မှတ်ထားသော Roll နေရာလွတ်များကို "
+            "ထိန်းသိမ်းရန် ပြုလုပ်ထားခြင်းဖြစ်ပါတယ်။"
+        )
+    return (
+        "🎉 <b>သင့် Roll Number ပြောင်းလဲမှု အသက်ဝင်ပါပြီ။</b>\n"
+        f"🏛 Major: <b>{safe_major}</b> (Sem {semester})\n"
+        f"🔁 Old Roll: <code>{safe_old}</code>\n"
+        f"✅ New Roll: <code>{safe_new}</code>\n\n"
+        "ယခုမှစပြီး Roll အသစ်ကို အသုံးပြုနိုင်ပါပြီ။"
+    )
+
+
+async def dispatch_roll_notifications(
+    bot,
+    db,
+    *,
+    batch_id: str,
+    major: str,
+    semester: int,
+    notifications: list[dict[str, Any]],
+    mode: str = "rollfill",
+) -> dict[str, Any]:
+    """Idempotently deliver roll-change DMs via persistent outbox without rolling back commits."""
+    outbox_entries = await upsert_notification_outbox(
+        db,
+        batch_id=batch_id,
+        major=major,
+        semester=semester,
+        mode=mode,
+        notifications=notifications,
+    )
+    sent_count = 0
+    failed_count = 0
+    skipped_count = 0
+    failures: list[dict[str, Any]] = []
+
+    for entry in outbox_entries:
+        outbox_id = str(entry["_id"])
+        if entry.get("status") == "sent":
+            sent_count += 1
+            continue
+
+        student_id = entry.get("student_tg_id")
+        if student_id is None or str(student_id).strip() == "":
+            err = "Missing Telegram user ID on student record"
+            await mark_notification_outbox_status(db, outbox_id, status="skipped_no_tg_id", error=err)
+            skipped_count += 1
+            failures.append({
+                "outbox_id": outbox_id,
+                "student_tg_id": None,
+                "student_name": entry.get("student_name") or "Unknown",
+                "error": err,
+                "status": "skipped_no_tg_id",
+            })
+            continue
+
+        msg_text = _build_roll_notification_text(
+            major=major,
+            semester=semester,
+            old_roll=str(entry.get("old_roll_no") or "?"),
+            new_roll=str(entry.get("new_roll_no") or "?"),
+            mode=mode,
+        )
+        try:
+            await bot.send_message(
+                chat_id=int(student_id),
+                text=msg_text,
+                parse_mode=ParseMode.HTML,
+            )
+            await mark_notification_outbox_status(db, outbox_id, status="sent")
+            sent_count += 1
+        except (TelegramError, ValueError, TypeError) as exc:
+            logger.warning("Could not notify student %s after batch %s: %s", student_id, batch_id, exc)
+            await mark_notification_outbox_status(db, outbox_id, status="failed", error=str(exc))
+            failed_count += 1
+            failures.append({
+                "outbox_id": outbox_id,
+                "student_tg_id": student_id,
+                "student_name": entry.get("student_name") or "Unknown",
+                "error": str(exc),
+                "status": "failed",
+            })
+
+    delivery_summary = {
+        "total": len(outbox_entries),
+        "sent": sent_count,
+        "failed": failed_count,
+        "skipped": skipped_count,
+        "undelivered": failed_count + skipped_count,
+    }
+    await record_notification_delivery(db, batch_id, summary=delivery_summary, failures=failures)
+    return {**delivery_summary, "failures": failures}
+
+
 async def notify_roll_changes(
     bot,
     db,
@@ -105,36 +222,19 @@ async def notify_roll_changes(
     major: str,
     semester: int,
     notifications: list[dict[str, Any]],
+    mode: str = "rollfill",
 ) -> list[dict[str, Any]]:
     """Send non-fatal DM notifications to students whose rolls changed; record failures."""
-    failures: list[dict[str, Any]] = []
-    for item in notifications:
-        student_id = item.get("student_tg_id")
-        if not student_id:
-            continue
-        try:
-            await bot.send_message(
-                chat_id=int(student_id),
-                text=(
-                    "🎉 <b>သင့် Roll Number ပြောင်းလဲမှု အသက်ဝင်ပါပြီ။</b>\n"
-                    f"🏛 Major: <b>{html.escape(major.upper())}</b> (Sem {semester})\n"
-                    f"🔁 Old Roll: <code>{html.escape(str(item.get('old_roll_no') or '?'))}</code>\n"
-                    f"✅ New Roll: <code>{html.escape(str(item.get('new_roll_no') or '?'))}</code>\n\n"
-                    "ယခုမှစပြီး Roll အသစ်ကို အသုံးပြုနိုင်ပါပြီ။"
-                ),
-                parse_mode=ParseMode.HTML,
-            )
-        except (TelegramError, ValueError, TypeError) as exc:
-            logger.warning("Could not notify student %s after batch %s: %s", student_id, batch_id, exc)
-            failures.append({
-                "student_tg_id": student_id,
-                "student_name": item.get("student_name") or "Unknown",
-                "error": str(exc),
-            })
-
-    if failures:
-        await record_notification_failures(db, batch_id, failures)
-    return failures
+    report = await dispatch_roll_notifications(
+        bot,
+        db,
+        batch_id=batch_id,
+        major=major,
+        semester=semester,
+        notifications=notifications,
+        mode=mode,
+    )
+    return report["failures"]
 
 
 async def _resolve_ec_major(update: Update, raw_arg: str | None = None) -> tuple[str | None, str | None]:
@@ -189,13 +289,18 @@ def _preroll_dashboard_content(proj: dict[str, Any], major: str) -> tuple[str, I
     gap_label = ", ".join(f"{g:02d}" for g in gaps[:12]) if gaps else "မရှိပါ"
     if len(gaps) > 12:
         gap_label += f" ... (+{len(gaps) - 12})"
+    reserved = proj.get("reserved_rolls") or []
+    res_label = ", ".join(f"{r:02d}" for r in reserved[:12]) if reserved else "မရှိပါ"
+    if len(reserved) > 12:
+        res_label += f" ... (+{len(reserved) - 12})"
 
     lines = [
         f"📋 <b>[{html.escape(major.upper())}] PRE-ROLL STAGING DASHBOARD</b>",
         f"📚 Semester {proj['semester']} ({html.escape(proj['academic_year'])})",
         "━━━━━━━━━━━━━━━━━━",
         f"👥 Active Students: <b>{active}</b> | `/list` Expected: <b>{html.escape(exp_label)}</b>",
-        f"🔢 Gaps Detected: <code>{html.escape(gap_label)}</code>",
+        f"🕳️ Ordinary Gaps: <code>{html.escape(gap_label)}</code>",
+        f"🔒 Reserved Positions: <code>{html.escape(res_label)}</code>",
         "",
         f"🔴 <b>Conflicts (Duplicate Targets):</b> <b>{len(conflicts)}</b>",
     ]
@@ -689,10 +794,13 @@ async def _send_rollfill_preview(
         return ConversationHandler.END
 
     gaps_txt = ", ".join(f"{g:02d}" for g in proj["applied_gaps"])
+    reserved = proj.get("reserved_rolls") or []
+    res_txt = ", ".join(f"{r:02d}" for r in reserved) if reserved else "မရှိပါ"
     header = (
         f"🔢 <b>[{html.escape(major.upper())}] ROLL FILL PREVIEW</b> (Sem {semester})\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"🕳️ Closing Gaps: <code>{html.escape(gaps_txt)}</code>\n"
+        f"🕳️ Closing Ordinary Gaps: <code>{html.escape(gaps_txt)}</code>\n"
+        f"🔒 Reserved (Preserved Empty): <code>{html.escape(res_txt)}</code>\n"
         f"👥 Total Affected Students: <b>{len(changes)}</b> ဦး\n"
         f"🎫 Token: <code>{html.escape(preview_doc['token'])}</code>"
     )
@@ -739,8 +847,14 @@ async def rollfill_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return ConversationHandler.END
 
     if not proj["detected_gaps"]:
+        res_list = proj.get("reserved_rolls") or []
+        res_note = (
+            f"\n🔒 Preserved Reserved Positions: <code>{html.escape(', '.join(f'{r:02d}' for r in res_list))}</code>"
+            if res_list else ""
+        )
         await message.reply_text(
-            f"✅ <b>[{html.escape(major.upper())}]</b> Active Roster တွင် Roll Gap လွတ်နေသော နံပါတ် မရှိပါ (Active: {proj['active_count']})။",
+            f"✅ <b>[{html.escape(major.upper())}]</b> Active Roster တွင် ဖြည့်ရမည့် Ordinary Roll Gap မရှိပါ (Active: {proj['active_count']})။"
+            + res_note,
             parse_mode=ParseMode.HTML,
         )
         return ConversationHandler.END
@@ -750,6 +864,8 @@ async def rollfill_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     context.user_data["rollfill_actor_id"] = user.id
 
     gaps_txt = ", ".join(f"{g:02d}" for g in proj["detected_gaps"])
+    reserved = proj.get("reserved_rolls") or []
+    res_txt = ", ".join(f"{r:02d}" for r in reserved) if reserved else "မရှိပါ"
     exp = proj["expected_count"]
     exp_label = str(exp) if exp is not None else "မသတ်မှတ်ရသေး (/list)"
     kb = InlineKeyboardMarkup([
@@ -761,8 +877,9 @@ async def rollfill_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         f"🔢 <b>[{html.escape(major.upper())}] STANDALONE ROLL FILL</b> (Sem {semester})\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"👥 Active Registered: <b>{proj['active_count']}</b> | `/list` Expected: <b>{html.escape(exp_label)}</b>\n"
-        f"🕳️ လွတ်နေသော Roll များ: <code>{html.escape(gaps_txt)}</code>\n\n"
-        "<i>Register မလုပ်ရသေးသော ကျောင်းသားများ ကျန်နေနိုင်ပါက Manual gap selection ကိုသာ သုံးပါ။</i>",
+        f"🕳️ Ordinary Gaps: <code>{html.escape(gaps_txt)}</code>\n"
+        f"🔒 Reserved Positions (Unchanged): <code>{html.escape(res_txt)}</code>\n\n"
+        "<i>Reserved positions များကို ကျော်၍သာ တွက်ချက်မည်ဖြစ်ပြီး Register မလုပ်ရသေးသော ကျောင်းသားများ ကျန်နေနိုင်ပါက Manual gap selection ကိုသာ သုံးပါ။</i>",
         reply_markup=kb,
         parse_mode=ParseMode.HTML,
     )
@@ -811,9 +928,13 @@ async def rollfill_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             await query.edit_message_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
             return ConversationHandler.END
         preview = await db.roll_operation_previews.find_one({"_id": token})
-        if preview:
+        if preview and preview.get("major"):
             major = preview.get("major")
-            db = get_db(major=major)
+            major_db = get_db(major=major)
+            if major_db is None:
+                await query.edit_message_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
+                return ConversationHandler.END
+            db = major_db
         if not major or not await is_major_authorized(user.id, major):
             await query.edit_message_text("⛔ ဒီ Major အတွက် ခွင့်ပြုချက်မရှိပါ။")
             return ConversationHandler.END
@@ -1002,3 +1123,263 @@ def build_rollfill_conversation() -> ConversationHandler:
         name="ec_roll_fill",
         persistent=False,
     )
+
+
+# ================= ⬆️ /unfill PERSISTENT RESERVED GAPS =================
+def _is_integer_token(raw: str) -> bool:
+    return bool(re.fullmatch(r"[+-]?\d+", raw.strip()))
+
+
+def _format_unfill_preview_lines(changes: list[dict[str, Any]]) -> list[str]:
+    lines: list[str] = []
+    for item in changes:
+        name = html.escape(str(item.get("student_name") or "Unknown"))
+        old_r = html.escape(str(item.get("old_roll_str") or "?"))
+        new_r = html.escape(str(item.get("new_roll_str") or "?"))
+        lines.append(f"Old <code>{old_r}</code> → New <code>{new_r}</code> ({name})")
+    return lines
+
+
+def _unfill_usage_message(is_sa: bool) -> str:
+    msg = (
+        "⬆️ <b>/unfill — Reserve Roll Positions</b>\n\n"
+        "<b>အသုံးပြုပုံ:</b> <code>/unfill &lt;roll1&gt; [roll2 ...]</code>\n"
+        "ဥပမာ: <code>/unfill 22 34</code>\n"
+    )
+    if is_sa:
+        msg += (
+            "\n<b>Super Admin Syntax:</b> <code>/unfill &lt;major&gt; &lt;roll1&gt; [roll2 ...]</code>\n"
+            "ဥပမာ: <code>/unfill ceit 22 34</code>\n"
+        )
+    msg += "\n<i>သတ်မှတ်ထားသော Roll များကို အမြဲတမ်း Empty/Reserved အဖြစ် သိမ်းဆည်းပြီး နောက်မှ Student များကို အပေါ်သို့ ရွှေ့ပေးပါမည်။</i>"
+    return msg
+
+
+async def parse_unfill_command_args(args: list[str], user_id: int) -> tuple[str, list[int], bool]:
+    """Validate `/unfill` arguments and enforce Major EC vs Super Admin authorization."""
+    is_sa = is_super_admin(user_id)
+    if not args:
+        raise RollChangeError(_unfill_usage_message(is_sa))
+
+    first = args[0].strip()
+    major: str | None = None
+    roll_tokens = args
+
+    if not _is_integer_token(first):
+        parsed_major = normalize_major(first)
+        if not parsed_major:
+            raise RollChangeError(
+                f"❌ <code>{html.escape(first)}</code> သည် မှန်ကန်သော Major code သို့မဟုတ် Roll နံပါတ် မဟုတ်ပါ။\n\n"
+                + _unfill_usage_message(is_sa)
+            )
+        if not is_sa:
+            assigned = await get_user_major(user_id)
+            if parsed_major != assigned:
+                raise RollChangeError(
+                    f"⛔ သင်သည် [{parsed_major.upper()}] Major အတွက် /unfill လုပ်ပိုင်ခွင့် မရှိပါ။"
+                )
+        major = parsed_major
+        roll_tokens = args[1:]
+        if not roll_tokens:
+            raise RollChangeError(_unfill_usage_message(is_sa))
+    else:
+        major = await get_user_major(user_id)
+
+    if not major or not await is_major_authorized(user_id, major):
+        raise RollChangeError("⛔ သက်ဆိုင်ရာ Major EC သို့မဟုတ် Super Admin များသာ /unfill ကို အသုံးပြုနိုင်ပါသည်။")
+
+    parsed_rolls: list[int] = []
+    for tok in roll_tokens:
+        clean = tok.strip()
+        if not _is_integer_token(clean):
+            raise RollChangeError(
+                f"❌ Roll <code>{html.escape(clean)}</code> သည် ဂဏန်းအပြည့် မဟုတ်ပါ။ Positive integer များသာ ထည့်ပါ။"
+            )
+        val = int(clean)
+        if val <= 0:
+            raise RollChangeError(
+                f"❌ Roll <code>{val}</code> မမှန်ပါ။ 1 နှင့်အထက် Positive integer များသာ ထည့်ပါ။"
+            )
+        parsed_rolls.append(val)
+
+    deduped = sorted(set(parsed_rolls))
+    had_duplicates = len(deduped) != len(parsed_rolls)
+    return major, deduped, had_duplicates
+
+
+async def unfill_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    user = update.effective_user
+    chat = update.effective_chat
+    if message is None or user is None:
+        return
+    if chat is not None and chat.type != "private":
+        await message.reply_text("🔒 Student data လုံခြုံရေးအတွက် `/unfill` ကို Bot DM မှာသာ အသုံးပြုပါ။")
+        return
+
+    args = list(context.args or [])
+    try:
+        major, requested_gaps, had_duplicates = await parse_unfill_command_args(args, user.id)
+    except RollChangeError as exc:
+        await message.reply_text(str(exc), parse_mode=ParseMode.HTML)
+        return
+
+    major_db = get_db(major=major)
+    if major_db is None:
+        await message.reply_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
+        return
+
+    try:
+        major, semester, academic_year, _ = await get_major_term_context(major_db, major)
+        preview_doc, proj = await create_roll_preview(
+            major_db,
+            actor_id=user.id,
+            major=major,
+            semester=semester,
+            academic_year=academic_year,
+            mode="unfill",
+            selected_gaps=requested_gaps,
+        )
+    except RollChangeError as exc:
+        await message.reply_text(str(exc), parse_mode=ParseMode.HTML)
+        return
+
+    req_txt = ", ".join(f"{g:02d}" for g in proj["requested_gaps"])
+    new_res_txt = ", ".join(f"{g:02d}" for g in proj["new_reservations"])
+    dup_note = "\nℹ️ <i>Duplicate roll argument များကို အလိုအလျောက် ဖယ်ရှားထားပါသည်။</i>" if had_duplicates else ""
+
+    shifted_res_lines: list[str] = []
+    for sr in proj.get("shifted_reservations") or []:
+        if sr["changed"]:
+            shifted_res_lines.append(f"<code>{sr['old_roll_str']} → {sr['new_roll_str']}</code>")
+        else:
+            shifted_res_lines.append(f"<code>{sr['old_roll_str']}</code> (unchanged)")
+    existing_res_section = (
+        f"\n🔒 Existing reserved: {', '.join(shifted_res_lines)}"
+        if shifted_res_lines else ""
+    )
+
+    header = (
+        f"⬆️ <b>UNFILL PREVIEW</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"🏛 Major: <b>{html.escape(major.upper())}</b>\n"
+        f"📚 Semester: <b>{semester}</b>\n"
+        f"🗓 Academic Year: <b>{html.escape(academic_year)}</b>\n\n"
+        f"📌 Requested gaps: <code>{html.escape(req_txt)}</code>{dup_note}\n"
+        f"👥 Active students: <b>{proj['active_count']}</b> (Count unchanged)\n"
+        f"🔁 Students to shift: <b>{len(proj['visible_changes'])}</b>\n"
+        f"🔢 Highest roll: <code>{proj['highest_before']} → {proj['highest_after']}</code>"
+        f"{existing_res_section}\n"
+        f"🆕 New reserved positions: <code>{html.escape(new_res_txt)}</code>\n"
+        f"🎫 Token: <code>{html.escape(preview_doc['token'])}</code>\n\n"
+        "<b>Preview:</b>"
+    )
+    footer = "<b>Confirm this operation?</b>"
+    kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("✅ Confirm", callback_data=f"uf:ok:{preview_doc['token']}"),
+            InlineKeyboardButton("❌ Cancel", callback_data=f"uf:c:{preview_doc['token']}"),
+        ]
+    ])
+    await send_chunked_html(
+        message,
+        header,
+        _format_unfill_preview_lines(proj["visible_changes"]),
+        footer=footer,
+        reply_markup=kb,
+    )
+
+
+async def unfill_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    user = update.effective_user
+    if query is None or user is None:
+        return
+
+    parts = (query.data or "").split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    token = parts[2] if len(parts) > 2 else ""
+
+    shared_db = get_db()
+    if shared_db is None:
+        await query.answer("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။", show_alert=True)
+        return
+
+    preview = await shared_db.roll_operation_previews.find_one({"_id": token}) if token else None
+    if preview is None:
+        await query.answer()
+        await query.edit_message_text("❌ Preview session ကို ရှာမတွေ့ပါ။ /unfill ကို ပြန်စတင်ပါ။")
+        return
+
+    if int(preview.get("actor_id") or 0) != int(user.id):
+        await query.answer("⛔ ဤ Confirmation button ကို မူလတင်သူ Admin/EC သာ နှိပ်နိုင်ပါသည်။", show_alert=True)
+        return
+
+    major = normalize_major(preview.get("major"))
+    if not major or not await is_major_authorized(user.id, major):
+        await query.answer("⛔ ဒီ Major အတွက် ခွင့်ပြုချက်မရှိပါ။", show_alert=True)
+        return
+
+    major_db = get_db(major=major)
+    if major_db is None:
+        await query.answer("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။", show_alert=True)
+        return
+
+    await query.answer()
+
+    if action == "c":
+        await major_db.roll_operation_previews.update_one(
+            {"_id": token, "actor_id": user.id, "status": "pending"},
+            {"$set": {"status": "cancelled"}},
+        )
+        await query.edit_message_text("🚫 `/unfill` ကို ပယ်ဖျက်လိုက်ပါပြီ။")
+        return
+
+    if action == "ok":
+        try:
+            result = await commit_roll_preview(
+                major_db,
+                token=token,
+                actor_id=user.id,
+                actor_username=user.username or "",
+            )
+        except RollChangeError as exc:
+            await query.edit_message_text(str(exc), parse_mode=ParseMode.HTML)
+            return
+
+        if result.get("deduplicated"):
+            await query.edit_message_text(
+                f"ℹ️ ဤ Unfill Batch (<code>{html.escape(result['batch_id'])}</code>) ကို Commit လုပ်ပြီးသားဖြစ်ပါသည်။",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        report = await dispatch_roll_notifications(
+            context.bot,
+            major_db,
+            batch_id=result["batch_id"],
+            major=result["major"],
+            semester=result["semester"],
+            notifications=result.get("notifications") or [],
+            mode="unfill",
+        )
+        res_txt = ", ".join(f"{r:02d}" for r in (result.get("reserved_rolls") or []))
+        dm_status = (
+            f"📨 DM Sent: <b>{report['sent']}</b> / {report['total']}\n"
+            f"⚠️ Failed / Undelivered DMs: <b>{report['undelivered']}</b>"
+        )
+        if report["undelivered"] > 0:
+            dm_status += (
+                "\n<i>(Roll changes နှင့် Reserved positions များကို Database တွင် Commit လုပ်ပြီးဖြစ်ပါသည်; "
+                "DM မရသူများကို Outbox record တွင် မှတ်တမ်းတင်ထားပါသည်)</i>"
+            )
+        await query.edit_message_text(
+            f"✅ <b>UNFILL COMPLETED</b>\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"🏛 Major: <b>{html.escape(result['major'].upper())}</b> (Sem {result['semester']})\n"
+            f"🔒 Active Reserved Positions: <code>{html.escape(res_txt)}</code>\n"
+            f"👥 Total Changed Students: <b>{result['count']}</b> ဦး\n"
+            f"{dm_status}\n"
+            f"🆔 Batch ID: <code>{html.escape(result['batch_id'])}</code>",
+            parse_mode=ParseMode.HTML,
+        )

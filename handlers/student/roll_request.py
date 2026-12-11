@@ -33,6 +33,7 @@ from services.roll_mapping_service import (
     create_roll_preview,
     format_roll_label,
     get_major_term_context,
+    load_active_reserved_rolls,
     _as_utc,
     utc_now,
 )
@@ -561,6 +562,11 @@ async def roll_status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             window_closes = window_closes.replace(tzinfo=timezone.utc)
         if datetime.now(timezone.utc) >= window_closes.astimezone(timezone.utc):
             window_open = False
+    reserved_docs = await load_active_reserved_rolls(db, major, semester, academic_year)
+    reserved_label = (
+        ", ".join(f"{int(r['roll_number']):02d}" for r in reserved_docs)
+        if reserved_docs else "မရှိပါ"
+    )
     window_state = "ဖွင့်ထား" if window_open else "ပိတ်ထား"
     await message.reply_text(
         f"📊 <b>[{html.escape(major.upper())}] ROLL CHANGE STATUS</b>\n"
@@ -572,6 +578,7 @@ async def roll_status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🟢 EC Approved · Finalize စောင့်: <b>{len(staged)}</b> ဦး\n"
         f"⌛ EC Approval စောင့်: <b>{len(waiting)}</b> ဦး\n"
         f"🔁 Request မတင်ရသေး: <b>{len(remaining)}</b> ဦး\n"
+        f"🔒 Reserved Empty Rolls: <code>{html.escape(reserved_label)}</code>\n"
         f"📈 အမှန်တကယ် ပြီးစီးမှု: <b>{percent:.1f}%</b>",
         parse_mode=ParseMode.HTML,
     )
@@ -693,6 +700,11 @@ async def roll_finalize_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if len(gaps) > 20:
         gap_summary += f" ... (+{len(gaps) - 20})"
 
+    reserved = proj.get("reserved_rolls") or []
+    res_summary = ", ".join(f"{r:02d}" for r in reserved[:20]) if reserved else "မရှိပါ"
+    if len(reserved) > 20:
+        res_summary += f" ... (+{len(reserved) - 20})"
+
     exp = proj["expected_count"]
     exp_label = str(exp) if exp is not None else "မသတ်မှတ်ရသေး (/list)"
     visible = proj["visible_changes"]
@@ -702,7 +714,8 @@ async def roll_finalize_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "━━━━━━━━━━━━━━━━━━\n"
         f"👥 Active Students: <b>{proj['active_count']}</b> | `/list` Expected: <b>{html.escape(exp_label)}</b>\n"
         f"🔁 Changed Rolls: <b>{len(visible)}</b> | Staged Requests: <b>{len(proj['staged_requests'])}</b>\n"
-        f"🕳️ Gap detected: <code>{html.escape(gap_summary)}</code>\n"
+        f"🕳️ Ordinary Gaps: <code>{html.escape(gap_summary)}</code>\n"
+        f"🔒 Reserved Positions (Preserved Empty): <code>{html.escape(res_summary)}</code>\n"
         f"🎫 Token: <code>{html.escape(preview_doc['token'])}</code>"
     )
 
@@ -836,7 +849,11 @@ async def roll_finalize_callback(update: Update, context: ContextTypes.DEFAULT_T
             return
         preview = await db.roll_operation_previews.find_one({"_id": arg})
         if preview and preview.get("major"):
-            db = get_db(major=preview["major"]) or db
+            major_db = get_db(major=preview["major"])
+            if major_db is None:
+                await query.edit_message_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
+                return
+            db = major_db
         try:
             result = await commit_roll_preview(db, token=arg, actor_id=user.id, actor_username=user.username or "")
         except RollChangeError as exc:

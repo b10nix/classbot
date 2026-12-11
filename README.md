@@ -59,7 +59,8 @@ Every command below is verified against [register.py](file:///c:/Users/ASUS/Docu
 | `/forceroll` | `/forceroll <old_roll> <new_roll>` or `/forceroll <major> <old_roll> <new_roll> [source_sem] [tg_id]` | Major EC / Super Admin (DM) | Force-update a student's roll number into the active semester (Major-scoped for ECs; duplicate checks scoped to target semester). |
 | `/rollwindow` | `/rollwindow <major> open [days]` or `/rollwindow <major> close` | Super Admin | Open (default 14 days) or close the student roll-change request window for a Major. |
 | `/rollfinalize` | `/rollfinalize <major>` | Super Admin (DM) | Preflight conflicts, preview all staged roll changes (`Old → New`) with optional gap-fill confirmation, commit atomically, and DM affected students. |
-| `/rollfill` | `/rollfill [major]` | Major EC / Super Admin (DM) | Detect empty roll gaps after finalization, verify `/list` roster completeness for full fill or accept manual gap numbers (`4 18`), preview shifts, and commit safely. |
+| `/rollfill` | `/rollfill [major]` | Major EC / Super Admin (DM) | Detect empty roll gaps after finalization (preserving persistent reserved positions), verify `/list` roster completeness for full fill or accept manual gap numbers (`4 18`), preview shifts, and commit safely. |
+| `/unfill` | `/unfill <roll1> [roll2 ...]` or `/unfill <major> <roll1> [roll2 ...]` (Super Admin) | Major EC / Super Admin (DM) | Reserve occupied roll positions as persistently empty gaps and shift subsequent active students & existing reservations upward after preview confirmation (does not delete/transfer students or alter student count). |
 | `/reconcilerolls` | `/reconcilerolls [apply]` | Super Admin | Run a dry-run roll/major reconciliation report; pass `apply` to execute reviewed fixes. |
 
 ### 🎓 Academic, Timetable & Attendance

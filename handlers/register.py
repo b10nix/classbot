@@ -29,6 +29,8 @@ from handlers.student.roll_request import (
 from handlers.student.roll_preroll import (
     build_preroll_conversation,
     build_rollfill_conversation,
+    unfill_cmd,
+    unfill_callback,
 )
 
 # 📌 Fund & Reports Imports
@@ -331,6 +333,8 @@ def register_all_handlers(app):
     app.add_handler(student_roll_conv)
     app.add_handler(build_preroll_conversation())
     app.add_handler(build_rollfill_conversation())
+    app.add_handler(CommandHandler("unfill", unfill_cmd))
+    app.add_handler(CallbackQueryHandler(unfill_callback, pattern=r"^uf:"))
 
     skip_conv = ConversationHandler(
         entry_points=[CommandHandler('skip', skip_start)],
