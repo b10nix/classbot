@@ -41,6 +41,7 @@ from handlers.finance.fund_admin import (
 )
 from handlers.finance.reports import (
     list_cmd, list_receive_total, list_cancel_cmd, LIST_TOTAL_STUDENTS,
+    relist_cmd, relist_callback,
     vault_cmd, hostel_cmd,
     export_cmd, export_callback,
     semhistory_cmd, semhistory_callback
@@ -469,6 +470,8 @@ def register_all_handlers(app):
     app.add_handler(CallbackQueryHandler(fund_selection_callback, pattern=r"^finpick:"))
 
     app.add_handler(CommandHandler('report', report_cmd))
+    app.add_handler(CommandHandler('relist', relist_cmd))
+    app.add_handler(CallbackQueryHandler(relist_callback, pattern=r'^rl:'))
     app.add_handler(CommandHandler('vault', vault_cmd))
     app.add_handler(CommandHandler('hostel', hostel_cmd))
     app.add_handler(CommandHandler('export', export_cmd))

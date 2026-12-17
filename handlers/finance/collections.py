@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
-from telegram.error import RetryAfter, TelegramError
+from telegram.error import BadRequest, ChatMigrated, Forbidden, RetryAfter, TelegramError
 from telegram.ext import (
     CallbackQueryHandler,
     CommandHandler,
@@ -39,6 +39,7 @@ from services.major_service import (
     resolve_ec_nick_by_id_in_major,
 )
 from utils.auth import is_super_admin
+from utils.constants import CLASS_GROUP_IDS, MAJOR_GROUP_IDS
 
 logger = logging.getLogger(__name__)
 
@@ -129,6 +130,32 @@ async def ensure_collection_indexes() -> None:
         logger.exception("Failed creating db.collections indexes.")
 
 
+def _parse_optional_int(value) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_thread_id(doc: dict | None) -> int | None:
+    if not isinstance(doc, dict):
+        return None
+    for key in ("message_thread_id", "target_thread_id", "topic_id"):
+        tid = _parse_optional_int(doc.get(key))
+        if tid is not None and tid > 0:
+            return tid
+    return None
+
+
+def _target_label(target_type: str | None) -> str:
+    return "Group" if str(target_type or "").strip().lower() == "group" else "Channel"
+
+
 async def get_major_channel_id(major: str) -> int | None:
     """Resolve target Channel ID from DB (/setchannel) first, then .env (<MAJOR>_CHANNEL)."""
     canon = normalize_major(major)
@@ -136,19 +163,183 @@ async def get_major_channel_id(major: str) -> int | None:
         return None
     db = get_shared_db()
     if db is not None:
-        doc = await db.collection_channels.find_one({"major": canon})
+        channels_col = getattr(db, "collection_channels", None)
+        doc = await channels_col.find_one({"major": canon}) if channels_col is not None else None
         if doc and doc.get("channel_id"):
-            try:
-                return int(doc["channel_id"])
-            except (TypeError, ValueError):
-                pass
+            cid = _parse_optional_int(doc.get("channel_id"))
+            if cid is not None:
+                return cid
     env_val = os.getenv(f"{canon.upper()}_CHANNEL", "").strip()
     if env_val:
-        try:
-            return int(env_val)
-        except ValueError:
-            logger.warning("Invalid %s_CHANNEL value in .env: %r", canon.upper(), env_val)
+        cid = _parse_optional_int(env_val)
+        if cid is not None:
+            return cid
+        logger.warning("Invalid %s_CHANNEL value in .env: %r", canon.upper(), env_val)
     return None
+
+
+async def resolve_collection_target(major: str) -> dict | None:
+    """Resolve where a major's new collection post should be published.
+
+    Priority:
+      1. Configured Channel (`db.collection_channels` or `<MAJOR>_CHANNEL`)
+      2. Configured Major Group Chat fallback (`db.collection_channels.group_id`,
+         `db.group_routes`, `<MAJOR>_MAJOR` in MAJOR_GROUP_IDS, or `<MAJOR>_GROUP_ID`),
+         with optional `message_thread_id` for forum topics. Shared CLASS_GROUP_IDS are excluded.
+      3. None if neither Channel nor Group is configured.
+    """
+    canon = normalize_major(major)
+    if not canon:
+        return None
+
+    db = get_shared_db()
+    channel_doc = None
+    if db is not None:
+        channels_col = getattr(db, "collection_channels", None)
+        if channels_col is not None:
+            channel_doc = await channels_col.find_one({"major": canon})
+
+    if channel_doc and channel_doc.get("channel_id"):
+        cid = _parse_optional_int(channel_doc.get("channel_id"))
+        if cid is not None:
+            return {
+                "chat_id": cid,
+                "target_type": "channel",
+                "thread_id": None,
+                "title": channel_doc.get("channel_title"),
+            }
+
+    env_channel = os.getenv(f"{canon.upper()}_CHANNEL", "").strip()
+    if env_channel:
+        cid = _parse_optional_int(env_channel)
+        if cid is not None:
+            return {
+                "chat_id": cid,
+                "target_type": "channel",
+                "thread_id": None,
+                "title": None,
+            }
+        logger.warning("Invalid %s_CHANNEL value in .env: %r", canon.upper(), env_channel)
+
+    # 2. Fallback to Major Group Chat when no Channel is configured.
+    if channel_doc and channel_doc.get("group_id"):
+        gid = _parse_optional_int(channel_doc.get("group_id"))
+        if gid is not None and gid not in CLASS_GROUP_IDS:
+            return {
+                "chat_id": gid,
+                "target_type": "group",
+                "thread_id": _parse_thread_id(channel_doc),
+                "title": channel_doc.get("group_title"),
+            }
+
+    route_docs: list[dict] = []
+    if db is not None:
+        group_routes_col = getattr(db, "group_routes", None)
+        if group_routes_col is not None:
+            route_docs = await group_routes_col.find({}).to_list(length=None)
+
+    route_by_gid: dict[int, dict] = {}
+    for rdoc in route_docs:
+        gid = _parse_optional_int(rdoc.get("group_id"))
+        if gid is None or gid in CLASS_GROUP_IDS:
+            continue
+        route_by_gid[gid] = rdoc
+        primary = normalize_major(rdoc.get("primary_major"))
+        routed = [m for val in (rdoc.get("majors") or []) if (m := normalize_major(val))]
+        if primary == canon or (primary is None and routed == [canon]):
+            return {
+                "chat_id": gid,
+                "target_type": "group",
+                "thread_id": _parse_thread_id(rdoc),
+                "title": rdoc.get("group_title") or rdoc.get("title"),
+            }
+
+    for env_gid in MAJOR_GROUP_IDS.get(canon, []):
+        gid = _parse_optional_int(env_gid)
+        if gid is None or gid in CLASS_GROUP_IDS:
+            continue
+        rdoc = route_by_gid.get(gid)
+        if rdoc:
+            primary = normalize_major(rdoc.get("primary_major"))
+            routed = [m for val in (rdoc.get("majors") or []) if (m := normalize_major(val))]
+            if (primary and primary != canon) or (routed and canon not in routed):
+                continue
+        return {
+            "chat_id": gid,
+            "target_type": "group",
+            "thread_id": _parse_thread_id(rdoc),
+            "title": rdoc.get("group_title") if rdoc else None,
+        }
+
+    for env_key in (f"{canon.upper()}_GROUP_ID", f"{canon.upper()}_GROUP"):
+        raw_env_gid = os.getenv(env_key, "").strip()
+        if raw_env_gid:
+            gid = _parse_optional_int(raw_env_gid)
+            if gid is not None and gid not in CLASS_GROUP_IDS:
+                thread_val = _parse_optional_int(os.getenv(f"{canon.upper()}_THREAD_ID", "").strip())
+                return {
+                    "chat_id": gid,
+                    "target_type": "group",
+                    "thread_id": thread_val if thread_val and thread_val > 0 else None,
+                    "title": None,
+                }
+    return None
+
+
+def _get_collection_target(col: dict) -> tuple[int | None, int | None, str, int | None]:
+    """Read stored destination metadata without re-resolving major settings."""
+    pub = col.get("published_post") or {}
+
+    raw_chat_id = col.get("target_chat_id")
+    if raw_chat_id is None:
+        raw_chat_id = pub.get("chat_id")
+    if raw_chat_id is None:
+        raw_chat_id = col.get("channel_id")
+
+    raw_msg_id = col.get("target_message_id")
+    if raw_msg_id is None:
+        raw_msg_id = pub.get("msg_id")
+
+    raw_type = col.get("target_type") or pub.get("target_type") or "channel"
+    target_type = str(raw_type).strip().lower()
+    if target_type not in {"channel", "group"}:
+        target_type = "channel"
+
+    raw_thread_id = col.get("target_thread_id")
+    if raw_thread_id is None:
+        raw_thread_id = pub.get("thread_id")
+
+    chat_id = _parse_optional_int(raw_chat_id)
+    msg_id = _parse_optional_int(raw_msg_id)
+    thread_id = _parse_optional_int(raw_thread_id)
+    if thread_id is not None and thread_id <= 0:
+        thread_id = None
+    return chat_id, msg_id, target_type, thread_id
+
+
+async def _persist_migrated_chat_id(db, col_id: str | None, major: str, old_chat_id: int, new_chat_id: int) -> None:
+    """Update persisted chat IDs when Telegram reports ChatMigrated."""
+    if db is None:
+        return
+    try:
+        if col_id:
+            cols = getattr(db, "collections", None)
+            if cols is not None:
+                await cols.update_one(
+                    {"col_id": col_id},
+                    {"$set": {
+                        "target_chat_id": int(new_chat_id),
+                        "published_post.chat_id": int(new_chat_id),
+                    }},
+                )
+        routes = getattr(db, "group_routes", None)
+        if routes is not None:
+            await routes.update_one(
+                {"group_id": int(old_chat_id)},
+                {"$set": {"group_id": int(new_chat_id)}},
+            )
+    except Exception:
+        logger.warning("Failed persisting migrated chat ID %s -> %s", old_chat_id, new_chat_id)
 
 
 async def _get_bot_username(bot) -> str:
@@ -200,27 +391,45 @@ def _build_channel_post_content(col: dict, bot_username: str) -> tuple[str, Inli
 
 
 async def sync_channel_post(bot, col: dict) -> bool:
-    """Auto-edit the original Channel post (Telegram auto-updates linked Discussion Group)."""
-    pub = col.get("published_post") or {}
-    chat_id = pub.get("chat_id")
-    msg_id = pub.get("msg_id")
+    """Edit the persisted collection post (Channel or Group Chat) in place."""
+    chat_id, msg_id, target_type, _thread_id = _get_collection_target(col)
     if not chat_id or not msg_id:
         return False
+    col_id = col.get("col_id")
+    major = str(col.get("major") or "")
     try:
         bot_username = await _get_bot_username(bot)
         text, markup = _build_channel_post_content(col, bot_username)
-        await bot.edit_message_text(
-            chat_id=int(chat_id),
-            message_id=int(msg_id),
-            text=text,
-            reply_markup=markup,
-            parse_mode=ParseMode.HTML,
-        )
-        return True
-    except TelegramError as exc:
+        try:
+            await bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=msg_id,
+                text=text,
+                reply_markup=markup,
+                parse_mode=ParseMode.HTML,
+            )
+            return True
+        except ChatMigrated as mig:
+            new_cid = int(mig.new_chat_id)
+            await _persist_migrated_chat_id(get_shared_db(), col_id, major, chat_id, new_cid)
+            col["target_chat_id"] = new_cid
+            if isinstance(col.get("published_post"), dict):
+                col["published_post"]["chat_id"] = new_cid
+            await bot.edit_message_text(
+                chat_id=new_cid,
+                message_id=msg_id,
+                text=text,
+                reply_markup=markup,
+                parse_mode=ParseMode.HTML,
+            )
+            return True
+    except (BadRequest, Forbidden, TelegramError) as exc:
         if "message is not modified" in str(exc).lower():
             return True
-        logger.warning("Could not sync channel post for collection %s: %s", col.get("col_id"), exc)
+        logger.warning(
+            "Could not sync %s post for collection %s (chat=%s, msg=%s): %s",
+            target_type, col_id, chat_id, msg_id, exc,
+        )
         return False
 
 
@@ -357,9 +566,10 @@ def _wizard_deadline_kb() -> InlineKeyboardMarkup:
     ])
 
 
-def _wizard_confirm_kb() -> InlineKeyboardMarkup:
+def _wizard_confirm_kb(target_type: str = "channel") -> InlineKeyboardMarkup:
+    btn_label = "✅ Group မှာ တင်မယ်" if target_type == "group" else "✅ Channel မှာ တင်မယ်"
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ Channel မှာ တင်မယ်", callback_data="colw:confirm")],
+        [InlineKeyboardButton(btn_label, callback_data="colw:confirm")],
         [InlineKeyboardButton("❌ Cancel", callback_data="colw:cancel")],
     ])
 
@@ -375,12 +585,12 @@ async def collect_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         await update.message.reply_text("⛔ သက်ဆိုင်ရာ Major EC သို့မဟုတ် Super Admin များသာ <code>/collect</code> သုံးနိုင်ပါသည်။", parse_mode=ParseMode.HTML)
         return ConversationHandler.END
 
-    channel_id = await get_major_channel_id(major)
-    if not channel_id:
+    target = await resolve_collection_target(major)
+    if not target:
         await update.message.reply_text(
-            f"⚠️ <b>[{major.upper()}]</b> အတွက် Channel ID မသတ်မှတ်ရသေးပါ။\n\n"
-            f"Bot ကို Channel Admin ပေးပြီး <code>/setchannel -100xxxxxxxxxx</code> ဖြင့် သတ်မှတ်ပါ "
-            f"(သို့မဟုတ် <code>.env</code> ထဲတွင် <code>{major.upper()}_CHANNEL=-100...</code> ထည့်ပါ)။",
+            f"⚠️ <b>[{major.upper()}]</b> အတွက် Channel ID သို့မဟုတ် Major Group Chat ID မသတ်မှတ်ရသေးပါ။\n\n"
+            f"• Channel ထည့်ရန်: Bot ကို Channel Admin ပေးပြီး <code>/setchannel -100xxxxxxxxxx</code> (သို့မဟုတ် <code>.env</code> ထဲတွင် <code>{major.upper()}_CHANNEL=-100...</code>)\n"
+            f"• Group Chat fallback သုံးရန်: Super Admin မှ <code>/setgroupmajor {major} &lt;group_id&gt;</code> (သို့မဟုတ် <code>.env</code> ထဲတွင် <code>{major.upper()}_MAJOR=-100...</code>) သတ်မှတ်ပါ။",
             parse_mode=ParseMode.HTML,
         )
         return ConversationHandler.END
@@ -388,12 +598,25 @@ async def collect_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
     _clear_other_finance_flows(context)
     context.user_data[_WIZARD_KEY] = {
         "major": major,
-        "channel_id": channel_id,
+        "channel_id": target["chat_id"] if target["target_type"] == "channel" else None,
+        "target_chat_id": target["chat_id"],
+        "target_type": target["target_type"],
+        "target_thread_id": target.get("thread_id"),
+        "target_title": target.get("title"),
         "created_by": user_id,
     }
 
+    target_note = (
+        f"📢 Target: <b>Channel</b> (<code>{target['chat_id']}</code>)"
+        if target["target_type"] == "channel"
+        else f"👥 Target: <b>Group Chat</b> (<code>{target['chat_id']}</code>)"
+    )
+    if target.get("thread_id"):
+        target_note += f" · Topic <code>{target['thread_id']}</code>"
+
     await update.message.reply_text(
         f"🆕 <b>[{major.upper()}] စာရင်းကောက်ခံမှု အသစ်ဖန်တီးခြင်း (1/4)</b>\n"
+        f"{target_note}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"📌 <b>အကြောင်းအရာ (Title)</b> ကို ရိုက်ထည့်ပေးပါ။\n"
         f"<i>ဥပမာ — Data Structures စာအုပ်မှာရန် (သို့) Field Trip လိုက်မည့်သူစာရင်း</i>",
@@ -499,26 +722,49 @@ async def collect_receive_deadline(update: Update, context: ContextTypes.DEFAULT
 
 async def _show_collect_preview(target, draft: dict, *, edit: bool) -> int:
     major = str(draft.get("major", "")).upper()
+    target_type = str(draft.get("target_type") or ("channel" if draft.get("channel_id") else "group")).lower()
+    target_chat_id = draft.get("target_chat_id") if draft.get("target_chat_id") is not None else draft.get("channel_id")
+    target_thread_id = draft.get("target_thread_id")
+    target_title = draft.get("target_title")
+    title_suffix = f" ({_esc(target_title)})" if target_title else ""
+
+    if target_type == "group":
+        target_line = f"👥 <b>Target: Group Chat</b>{title_suffix} (<code>{target_chat_id}</code>)"
+        if target_thread_id:
+            target_line += f" · Topic <code>{target_thread_id}</code>"
+        preview_title = "Group Post Preview (4/4)"
+        footer_note = "<i>Channel မသတ်မှတ်ထားသဖြင့် Major Group Chat ထဲသို့ Post တင်ပေးပါမည်။</i>"
+    else:
+        target_line = f"📢 <b>Target: Channel</b>{title_suffix} (<code>{target_chat_id}</code>)"
+        preview_title = "Channel Post Preview (4/4)"
+        footer_note = "<i>အတည်ပြုပြီးတာနဲ့ Channel ထဲကို Post တင်ပေးပါမယ် (Discussion Group ထဲ အလိုအလျောက် Forward ရောက်ပါမယ်)။</i>"
+
     text = (
-        f"👁️ <b>Channel Post Preview (4/4)</b>\n"
+        f"👁️ <b>{preview_title}</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"🏛 <b>Major:</b> {major}\n"
-        f"📢 <b>Target Channel ID:</b> <code>{draft.get('channel_id')}</code>\n"
+        f"{target_line}\n"
         f"📌 <b>အကြောင်းအရာ:</b> {_esc(draft.get('title'))}\n"
         f"💰 <b>ဈေးနှုန်း:</b> {_fmt_price(draft.get('price'))}\n"
         f"⏰ <b>Deadline:</b> <code>{_fmt_dt(draft.get('deadline_dt'))}</code> (MMT)\n\n"
-        f"<i>အတည်ပြုပြီးတာနဲ့ Channel ထဲကို Post တင်ပေးပါမယ် (Discussion Group ထဲ အလိုအလျောက် Forward ရောက်ပါမယ်)။</i>"
+        f"{footer_note}"
     )
+    kb = _wizard_confirm_kb(target_type)
     if edit:
-        await target.edit_message_text(text, reply_markup=_wizard_confirm_kb(), parse_mode=ParseMode.HTML)
+        await target.edit_message_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
     else:
-        await target.reply_text(text, reply_markup=_wizard_confirm_kb(), parse_mode=ParseMode.HTML)
+        await target.reply_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
     return COL_CONFIRM
 
 
 async def collect_confirm_publish(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
-    await query.answer()
+    if query is None:
+        return ConversationHandler.END
+    try:
+        await query.answer()
+    except TelegramError:
+        pass
     draft = context.user_data.get(_WIZARD_KEY)
     if not draft or not draft.get("title") or not draft.get("deadline_dt"):
         context.user_data.pop(_WIZARD_KEY, None)
@@ -530,6 +776,20 @@ async def collect_confirm_publish(update: Update, context: ContextTypes.DEFAULT_
     if not await is_major_authorized(user_id, major):
         context.user_data.pop(_WIZARD_KEY, None)
         await query.edit_message_text("⛔ Permission မရှိတော့ပါ။")
+        return ConversationHandler.END
+
+    raw_chat_id = draft.get("target_chat_id") if draft.get("target_chat_id") is not None else draft.get("channel_id")
+    target_chat_id = _parse_optional_int(raw_chat_id)
+    target_type = str(draft.get("target_type") or "channel").lower()
+    if target_type not in {"channel", "group"}:
+        target_type = "channel"
+    target_thread_id = _parse_optional_int(draft.get("target_thread_id"))
+    if target_thread_id is not None and target_thread_id <= 0:
+        target_thread_id = None
+
+    if target_chat_id is None:
+        context.user_data.pop(_WIZARD_KEY, None)
+        await query.edit_message_text("⚠️ Target Chat ID မတွေ့ပါ။ <code>/collect</code> ဖြင့် ပြန်စပါ။", parse_mode=ParseMode.HTML)
         return ConversationHandler.END
 
     db = get_shared_db()
@@ -549,48 +809,102 @@ async def collect_confirm_publish(update: Update, context: ContextTypes.DEFAULT_
         "status": "open",
         "created_by": user_id,
         "created_at": now_utc,
+        "target_chat_id": target_chat_id,
+        "target_message_id": None,
+        "target_type": target_type,
+        "target_thread_id": target_thread_id,
         "published_post": None,
         "last_reminded_at": None,
         "entries": [],
     }
 
+    actual_chat_id = target_chat_id
     try:
         bot_username = await _get_bot_username(context.bot)
         post_text, post_markup = _build_channel_post_content(col_doc, bot_username)
-        sent = await context.bot.send_message(
-            chat_id=int(draft["channel_id"]),
-            text=post_text,
-            reply_markup=post_markup,
-            parse_mode=ParseMode.HTML,
+        send_kwargs = {
+            "chat_id": actual_chat_id,
+            "text": post_text,
+            "reply_markup": post_markup,
+            "parse_mode": ParseMode.HTML,
+        }
+        if target_thread_id is not None:
+            send_kwargs["message_thread_id"] = target_thread_id
+        try:
+            sent = await context.bot.send_message(**send_kwargs)
+        except ChatMigrated as mig:
+            actual_chat_id = int(mig.new_chat_id)
+            send_kwargs["chat_id"] = actual_chat_id
+            await _persist_migrated_chat_id(db, None, major, target_chat_id, actual_chat_id)
+            sent = await context.bot.send_message(**send_kwargs)
+    except (BadRequest, Forbidden, TelegramError) as exc:
+        logger.exception("Failed posting collection to %s %s", target_type, target_chat_id)
+        perm_hint = (
+            "Bot ကို Channel Admin ပေးထားကြောင်း စစ်ဆေးပါ။"
+            if target_type == "channel"
+            else "Bot သည် အဆိုပါ Major Group ထဲတွင် စာပို့ခွင့် (Send Messages permission) ရှိကြောင်း စစ်ဆေးပါ။"
         )
-    except TelegramError as exc:
-        logger.exception("Failed posting collection to channel %s", draft.get("channel_id"))
         await query.edit_message_text(
-            f"❌ Channel ထဲသို့ Post တင်၍ မရပါ။ Bot ကို Channel Admin ပေးထားကြောင်း စစ်ဆေးပါ။\n"
+            f"❌ {_target_label(target_type)} ထဲသို့ Post တင်၍ မရပါ။ {perm_hint}\n"
             f"<code>{_esc(exc)}</code>",
             parse_mode=ParseMode.HTML,
         )
         context.user_data.pop(_WIZARD_KEY, None)
         return ConversationHandler.END
 
-    col_doc["published_post"] = {"chat_id": int(draft["channel_id"]), "msg_id": sent.message_id}
+    pin_warning = ""
+    if target_type == "group":
+        pin_fn = getattr(context.bot, "pin_chat_message", None)
+        if callable(pin_fn):
+            try:
+                await pin_fn(
+                    chat_id=actual_chat_id,
+                    message_id=sent.message_id,
+                    disable_notification=True,
+                )
+            except (BadRequest, Forbidden, TelegramError) as exc:
+                logger.warning(
+                    "Could not pin collection %s in group %s (published successfully): %s",
+                    col_id, actual_chat_id, exc,
+                )
+                pin_warning = "\n⚠️ <i>Group ထဲတွင် Pin permission မရှိသဖြင့် Auto-Pin မလုပ်နိုင်ပါ (Post ကို အောင်မြင်စွာ တင်ပြီးပါပြီ)။</i>"
+
+    col_doc["target_chat_id"] = actual_chat_id
+    col_doc["target_message_id"] = sent.message_id
+    col_doc["target_type"] = target_type
+    col_doc["target_thread_id"] = target_thread_id
+    col_doc["published_post"] = {
+        "chat_id": actual_chat_id,
+        "msg_id": sent.message_id,
+        "target_type": target_type,
+        "thread_id": target_thread_id,
+    }
     await db.collections.insert_one(col_doc)
     try:
+        audit_details = {
+            "price": col_doc["price"],
+            "target_chat_id": actual_chat_id,
+            "target_type": target_type,
+            "target_thread_id": target_thread_id,
+        }
+        if target_type == "channel":
+            audit_details["channel_id"] = actual_chat_id
         await log_audit(
             db, major=major, actor_id=user_id, action="collection_created",
             entity_type="collection", entity_id=col_id, target_name=col_doc["title"],
-            details={"price": col_doc["price"], "channel_id": draft["channel_id"]},
+            details=audit_details,
         )
     except Exception:
         logger.exception("Audit log failed for collection_created")
 
     context.user_data.pop(_WIZARD_KEY, None)
+    dest_name = _target_label(target_type)
     await query.edit_message_text(
-        f"✅ <b>[{major.upper()}] Channel မှာ Post တင်ပြီးပါပြီ!</b>\n"
+        f"✅ <b>[{major.upper()}] {dest_name} မှာ Post တင်ပြီးပါပြီ!</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"📌 {_esc(col_doc['title'])}\n"
         f"💰 {_fmt_price(col_doc['price'])}\n"
-        f"⏰ Deadline: <code>{_fmt_dt(col_doc['deadline_dt'])}</code> (MMT)\n\n"
+        f"⏰ Deadline: <code>{_fmt_dt(col_doc['deadline_dt'])}</code> (MMT){pin_warning}\n\n"
         f"စာရင်းစစ်ရန် / ပြင်ရန် / Remind လုပ်ရန် <code>/collection</code> ကို သုံးနိုင်ပါသည်။",
         parse_mode=ParseMode.HTML,
     )
@@ -907,6 +1221,8 @@ async def _render_collection_detail(target, context: ContextTypes.DEFAULT_TYPE, 
     entries = col.get("entries") or []
     total_cnt = len(entries)
 
+    target_chat_id, _, target_type, _ = _get_collection_target(col)
+    dest_str = f"{_target_label(target_type)} (<code>{target_chat_id}</code>)" if target_chat_id else _target_label(target_type)
     status_badge = "🟢 ဖွင့်ထားသည် (Open)" if is_open else "🔒 ပိတ်ထားသည် (Closed)"
     lines = []
     if notice:
@@ -916,6 +1232,7 @@ async def _render_collection_detail(target, context: ContextTypes.DEFAULT_TYPE, 
         f"📋 <b>[{major}] Collection Dashboard</b>",
         "━━━━━━━━━━━━━━━━━━",
         f"📌 <b>အကြောင်းအရာ:</b> {title}",
+        f"📍 <b>Target:</b> {dest_str}",
         f"💰 <b>ဈေးနှုန်း:</b> {_fmt_price(price)}",
         f"⏰ <b>Deadline:</b> <code>{_fmt_dt(col.get('deadline_dt'))}</code> (MMT)",
         f"📊 <b>အခြေအနေ:</b> {status_badge}",
@@ -1109,9 +1426,11 @@ async def _render_remind_menu(query, col: dict):
         lines.append("ℹ️ <i>ဈေးနှုန်းမပါသော လူစာရင်းကောက်ခံမှုဖြစ်၍ ငွေတောင်း DM မလိုအပ်ပါ။ (ဈေးနှုန်းထည့်လိုပါက Edit မှ ပြင်နိုင်ပါသည်)</i>")
 
     if is_open:
-        lines.append("\n📣 စာရင်းဖွင့်ထားဆဲဖြစ်၍ Channel Post အောက်တွင် Deadline နှိုးဆော်စာ Reply တင်နိုင်ပါသည်။")
+        _, _, target_type, _ = _get_collection_target(col)
+        dest_name = _target_label(target_type)
+        lines.append(f"\n📣 စာရင်းဖွင့်ထားဆဲဖြစ်၍ {dest_name} Post အောက်တွင် Deadline နှိုးဆော်စာ Reply တင်နိုင်ပါသည်။")
         rows.append([
-            InlineKeyboardButton("📣 Channel မှာ Deadline နှိုးဆော်မယ်", callback_data=f"colm:rem_chan:{col_id}")
+            InlineKeyboardButton(f"📣 {dest_name} မှာ Deadline နှိုးဆော်မယ်", callback_data=f"colm:rem_chan:{col_id}")
         ])
 
     last_rem = col.get("last_reminded_at")
@@ -1308,6 +1627,8 @@ async def collection_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     if action == "editmenu":
         await query.answer()
+        _, _, target_type, _ = _get_collection_target(col)
+        dest_name = _target_label(target_type)
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton("📝 အကြောင်းအရာ (Title) ပြင်မယ်", callback_data=f"colm:edit:title:{col_id}")],
             [InlineKeyboardButton("💰 ဈေးနှုန်း (Price) ပြင်မယ် / ထည့်မယ်", callback_data=f"colm:edit:price:{col_id}")],
@@ -1316,7 +1637,7 @@ async def collection_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         ])
         return await query.edit_message_text(
             f"✏️ <b>ပြင်ဆင်လိုသောအပိုင်းကို ရွေးပါ</b>\n📌 {_esc(col.get('title'))}\n\n"
-            f"<i>ပြင်ဆင်ပြီးတာနဲ့ Channel Post ကိုပါ အလိုအလျောက် Update လုပ်ပေးပါမယ်။</i>",
+            f"<i>ပြင်ဆင်ပြီးတာနဲ့ {dest_name} Post ကိုပါ အလိုအလျောက် Update လုပ်ပေးပါမယ်။</i>",
             reply_markup=kb,
             parse_mode=ParseMode.HTML,
         )
@@ -1357,10 +1678,11 @@ async def collection_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     if action == "rem_chan":
         if col.get("status") != "open":
-            return await query.answer("စာရင်းပိတ်ပြီးဖြစ်၍ Channel နှိုးဆော်စာ ပို့မရပါ။", show_alert=True)
-        pub = col.get("published_post") or {}
-        if not pub.get("chat_id") or not pub.get("msg_id"):
-            return await query.answer("မူလ Channel Post ကို ရှာမတွေ့ပါ။", show_alert=True)
+            return await query.answer("စာရင်းပိတ်ပြီးဖြစ်၍ Deadline နှိုးဆော်စာ ပို့မရပါ။", show_alert=True)
+        chat_id, msg_id, target_type, thread_id = _get_collection_target(col)
+        dest_name = _target_label(target_type)
+        if not chat_id:
+            return await query.answer(f"မူလ {dest_name} Post ကို ရှာမတွေ့ပါ။", show_alert=True)
         try:
             bot_username = await _get_bot_username(context.bot)
             url = f"https://t.me/{bot_username}?start=col_{col_id}"
@@ -1372,17 +1694,33 @@ async def collection_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
                 f"👥 လက်ရှိစာရင်းသွင်းပြီး: <b>{len(col.get('entries') or [])}</b> ဦး\n\n"
                 f"<i>မသွင်းရသေးသူများ အချိန်မီ စာရင်းသွင်းပေးကြပါ။</i>"
             )
-            await context.bot.send_message(
-                chat_id=int(pub["chat_id"]),
-                reply_to_message_id=int(pub["msg_id"]),
-                text=rem_text,
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📝 အမြန်စာရင်းသွင်းမယ်", url=url)]]),
-                parse_mode=ParseMode.HTML,
-            )
+            rem_kwargs = {
+                "chat_id": int(chat_id),
+                "text": rem_text,
+                "reply_markup": InlineKeyboardMarkup([[InlineKeyboardButton("📝 အမြန်စာရင်းသွင်းမယ်", url=url)]]),
+                "parse_mode": ParseMode.HTML,
+            }
+            if msg_id is not None:
+                rem_kwargs["reply_to_message_id"] = int(msg_id)
+            if thread_id is not None:
+                rem_kwargs["message_thread_id"] = int(thread_id)
+            try:
+                await context.bot.send_message(**rem_kwargs)
+            except ChatMigrated as mig:
+                new_cid = int(mig.new_chat_id)
+                rem_kwargs["chat_id"] = new_cid
+                await _persist_migrated_chat_id(db, col_id, major, chat_id, new_cid)
+                await context.bot.send_message(**rem_kwargs)
+            except BadRequest as exc:
+                if "replied" in str(exc).lower() and "reply_to_message_id" in rem_kwargs:
+                    rem_kwargs.pop("reply_to_message_id", None)
+                    await context.bot.send_message(**rem_kwargs)
+                else:
+                    raise
             await db.collections.update_one({"col_id": col_id}, {"$set": {"last_reminded_at": datetime.now(timezone.utc)}})
-            await query.answer("✅ Channel မှာ နှိုးဆော်စာ တင်ပြီးပါပြီ!")
-            return await _render_collection_detail(query, context, col, edit=True, notice="Channel မှာ Deadline Reminder တင်ပြီးပါပြီ။")
-        except TelegramError as exc:
+            await query.answer(f"✅ {dest_name} မှာ နှိုးဆော်စာ တင်ပြီးပါပြီ!")
+            return await _render_collection_detail(query, context, col, edit=True, notice=f"{dest_name} မှာ Deadline Reminder တင်ပြီးပါပြီ။")
+        except (BadRequest, Forbidden, TelegramError) as exc:
             err_preview = str(exc)[:150]
             await query.answer(f"❌ ပို့မရပါ: {err_preview}", show_alert=True)
             return
@@ -1395,8 +1733,10 @@ async def collection_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
         col["status"] = "closed"
         synced = await sync_channel_post(context.bot, col)
+        _, _, target_type, _ = _get_collection_target(col)
+        dest_name = _target_label(target_type)
         await query.answer("🔒 စာရင်းပိတ်ပြီးပါပြီ။")
-        note = "စာရင်းပိတ်ပြီး Channel Post ကို Update လုပ်ပြီးပါပြီ။" if synced else "စာရင်းပိတ်ပြီးပါပြီ (Channel Post Edit မအောင်မြင်ပါ)။"
+        note = f"စာရင်းပိတ်ပြီး {dest_name} Post ကို Update လုပ်ပြီးပါပြီ။" if synced else f"စာရင်းပိတ်ပြီးပါပြီ ({dest_name} Post Edit မအောင်မြင်ပါ)။"
         return await _render_collection_detail(query, context, col, edit=True, notice=note)
 
     if action == "reopen":
@@ -1412,8 +1752,10 @@ async def collection_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
         col["status"] = "open"
         synced = await sync_channel_post(context.bot, col)
+        _, _, target_type, _ = _get_collection_target(col)
+        dest_name = _target_label(target_type)
         await query.answer("🔓 စာရင်းပြန်ဖွင့်ပြီးပါပြီ။")
-        note = "စာရင်းပြန်ဖွင့်ပြီး Channel Post ကို Update လုပ်ပြီးပါပြီ။" if synced else "စာရင်းပြန်ဖွင့်ပြီးပါပြီ။"
+        note = f"စာရင်းပြန်ဖွင့်ပြီး {dest_name} Post ကို Update လုပ်ပြီးပါပြီ။" if synced else "စာရင်းပြန်ဖွင့်ပြီးပါပြီ။"
         return await _render_collection_detail(query, context, col, edit=True, notice=note)
 
 
@@ -1490,7 +1832,9 @@ async def col_clear_price_callback(update: Update, context: ContextTypes.DEFAULT
     col = await db.collections.find_one({"col_id": col_id, "major": major})
     if col:
         await sync_channel_post(context.bot, col)
-        await _render_collection_detail(query, context, col, edit=True, notice="ဈေးနှုန်းဖြုတ်ပြီး Channel Post ကို Update လုပ်ပြီးပါပြီ။")
+        _, _, target_type, _ = _get_collection_target(col)
+        dest_name = _target_label(target_type)
+        await _render_collection_detail(query, context, col, edit=True, notice=f"ဈေးနှုန်းဖြုတ်ပြီး {dest_name} Post ကို Update လုပ်ပြီးပါပြီ။")
     return ConversationHandler.END
 
 
@@ -1549,8 +1893,10 @@ async def col_edit_receive(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     if col:
         await sync_channel_post(context.bot, col)
+        _, _, target_type, _ = _get_collection_target(col)
+        dest_name = _target_label(target_type)
         await _render_collection_detail(
-            update.message, context, col, edit=False, notice="ပြင်ဆင်ပြီး Channel Post ကိုပါ Update လုပ်ပြီးပါပြီ။"
+            update.message, context, col, edit=False, notice=f"ပြင်ဆင်ပြီး {dest_name} Post ကိုပါ Update လုပ်ပြီးပါပြီ။"
         )
     return ConversationHandler.END
 
