@@ -13,7 +13,7 @@ from telegram.ext import ConversationHandler
 
 from handlers.finance import collections, reports
 from handlers.student import user as register_user
-from services import roll_mapping_service
+from services import major_service, roll_mapping_service
 from tests.test_roll_upgrade import RollMockCollection
 
 
@@ -457,6 +457,144 @@ class CollectionGroupFallbackTests(unittest.IsolatedAsyncioTestCase):
             collections._get_collection_target(very_old),
             (-100444, None, "channel", None),
         )
+
+
+class PartialMajorOnboardingTests(unittest.IsolatedAsyncioTestCase):
+    def _make_shared_db(self, route_docs=None):
+        return SimpleNamespace(
+            user_settings=RollMockCollection([]),
+            ec_roles=RollMockCollection([]),
+            group_routes=RollMockCollection(route_docs or []),
+            student_info=RollMockCollection([]),
+        )
+
+    async def test_partial_config_single_match_proceeds_and_skips_unconfigured_groups(self):
+        # Only 3 of 7 majors configured (CEIT, EP via default map; MC via group_routes); zero/None ignored.
+        default_groups = {
+            -100101: {"ceit"},
+            -100102: {"ep"},
+        }
+        shared = self._make_shared_db([
+            {"group_id": -100103, "primary_major": "mc"},
+            {"group_id": 0, "primary_major": "ec"},
+            {"group_id": None, "primary_major": "civil"},
+        ])
+        checked_chat_ids: list[int] = []
+
+        async def _get_member(*, chat_id, user_id):
+            checked_chat_ids.append(chat_id)
+            return SimpleNamespace(status="member" if chat_id == -100101 else "left")
+
+        bot = SimpleNamespace(get_chat_member=AsyncMock(side_effect=_get_member))
+        major_service._LAST_UNCONFIGURED_LOG_STATE = None
+
+        with (
+            patch.object(major_service, "get_shared_db", return_value=shared),
+            patch.object(major_service, "is_super_admin", return_value=False),
+            patch.object(major_service, "find_student_record_by_user_id", new=AsyncMock(return_value=(None, None))),
+            patch.object(major_service, "GROUP_DEFAULT_MAJORS", default_groups),
+        ):
+            majors, err = await major_service.resolve_user_major_candidates_from_groups(555, bot)
+
+        self.assertIsNone(err)
+        self.assertEqual(majors, ["ceit"])
+        self.assertEqual(set(checked_chat_ids), {-100101, -100102, -100103})
+        self.assertNotIn(0, checked_chat_ids)
+        self.assertNotIn(None, checked_chat_ids)
+
+    async def test_partial_config_multi_match_returns_all_matched_candidates(self):
+        default_groups = {-100101: {"ceit"}, -100102: {"ep"}}
+        shared = self._make_shared_db([{"group_id": -100103, "primary_major": "mc"}])
+        bot = SimpleNamespace(
+            get_chat_member=AsyncMock(
+                side_effect=lambda *, chat_id, user_id: SimpleNamespace(
+                    status="member" if chat_id in (-100101, -100103) else "left"
+                )
+            )
+        )
+        with (
+            patch.object(major_service, "get_shared_db", return_value=shared),
+            patch.object(major_service, "is_super_admin", return_value=False),
+            patch.object(major_service, "find_student_record_by_user_id", new=AsyncMock(return_value=(None, None))),
+            patch.object(major_service, "GROUP_DEFAULT_MAJORS", default_groups),
+        ):
+            majors, err = await major_service.resolve_user_major_candidates_from_groups(555, bot)
+
+        self.assertIsNone(err)
+        self.assertEqual(majors, ["ceit", "mc"])
+
+    async def test_partial_config_zero_matches_shows_helpful_user_message(self):
+        default_groups = {-100101: {"ceit"}, -100102: {"ep"}}
+        shared = self._make_shared_db()
+        bot = SimpleNamespace(get_chat_member=AsyncMock(return_value=SimpleNamespace(status="left")))
+
+        with (
+            patch.object(major_service, "get_shared_db", return_value=shared),
+            patch.object(major_service, "is_super_admin", return_value=False),
+            patch.object(major_service, "find_student_record_by_user_id", new=AsyncMock(return_value=(None, None))),
+            patch.object(major_service, "GROUP_DEFAULT_MAJORS", default_groups),
+        ):
+            majors, err = await major_service.resolve_user_major_candidates_from_groups(555, bot)
+
+        self.assertEqual(majors, [])
+        self.assertIsNotNone(err)
+        self.assertNotIn("Major Group mapping မပြည့်စုံသေးပါ", err)
+        self.assertIn("Member မဖြစ်သေးခြင်း", err)
+
+    async def test_zero_configured_majors_fails_closed_with_admin_error(self):
+        shared = self._make_shared_db()
+        bot = SimpleNamespace(get_chat_member=AsyncMock())
+
+        with (
+            patch.object(major_service, "get_shared_db", return_value=shared),
+            patch.object(major_service, "is_super_admin", return_value=False),
+            patch.object(major_service, "find_student_record_by_user_id", new=AsyncMock(return_value=(None, None))),
+            patch.object(major_service, "GROUP_DEFAULT_MAJORS", {}),
+        ):
+            majors, err = await major_service.resolve_user_major_candidates_from_groups(555, bot)
+
+        self.assertEqual(majors, [])
+        self.assertIn("Major Group များကို မသတ်မှတ်ရသေးပါ", err)
+        bot.get_chat_member.assert_not_awaited()
+
+    async def test_configured_group_api_error_fails_closed_without_misassigning(self):
+        default_groups = {-100101: {"ceit"}, -100102: {"ep"}}
+        shared = self._make_shared_db()
+
+        async def _flaky_get_member(*, chat_id, user_id):
+            if chat_id == -100101:
+                return SimpleNamespace(status="member")
+            raise BadRequest("Chat not found or bot lacks permission")
+
+        bot = SimpleNamespace(get_chat_member=AsyncMock(side_effect=_flaky_get_member))
+        with (
+            patch.object(major_service, "get_shared_db", return_value=shared),
+            patch.object(major_service, "is_super_admin", return_value=False),
+            patch.object(major_service, "find_student_record_by_user_id", new=AsyncMock(return_value=(None, None))),
+            patch.object(major_service, "GROUP_DEFAULT_MAJORS", default_groups),
+        ):
+            majors, err = await major_service.resolve_user_major_candidates_from_groups(555, bot)
+
+        self.assertEqual(majors, [])
+        self.assertIn("စစ်ဆေးမှု မပြည့်စုံပါ", err)
+
+    async def test_throttled_unconfigured_major_warning_does_not_spam(self):
+        default_groups = {-100101: {"ceit"}}
+        shared = self._make_shared_db()
+        bot = SimpleNamespace(get_chat_member=AsyncMock(return_value=SimpleNamespace(status="member")))
+        major_service._LAST_UNCONFIGURED_LOG_STATE = None
+
+        with (
+            patch.object(major_service, "get_shared_db", return_value=shared),
+            patch.object(major_service, "is_super_admin", return_value=False),
+            patch.object(major_service, "find_student_record_by_user_id", new=AsyncMock(return_value=(None, None))),
+            patch.object(major_service, "GROUP_DEFAULT_MAJORS", default_groups),
+            patch.object(major_service.logger, "warning") as warn_mock,
+        ):
+            await major_service.resolve_user_major_candidates_from_groups(555, bot)
+            await major_service.resolve_user_major_candidates_from_groups(556, bot)
+
+        self.assertEqual(warn_mock.call_count, 1)
 
 
 if __name__ == "__main__":
