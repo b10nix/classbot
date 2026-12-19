@@ -1017,6 +1017,297 @@ async def report_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ================= 🔔 ငွေမသွင်းရသေးသူများကို သတိပေးရန် (/remind) =================
+def _clean_tg_username(value) -> str:
+    clean = str(value or "").strip().lstrip("@")
+    if not clean or clean.lower() in {"none", "null", "unknown"}:
+        return ""
+    return clean
+
+
+def _clean_ec_display_name(value, *, raw_id: int | None = None) -> str:
+    clean = str(value or "").strip()
+    if not clean or clean.lower() in {"none", "null", "unknown", "unassigned"}:
+        return ""
+    if raw_id is not None and clean == str(raw_id):
+        return ""
+    return clean
+
+
+def _normalize_roll_token_int(value) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if 1 <= value <= 999 else None
+    num = extract_roll_number(str(value))
+    return num if 1 <= num <= 999 else None
+
+
+def _role_matches_student_roll(role_doc: dict, student_roll: int, major: str) -> bool:
+    """Return True if an ec_roles document explicitly assigns `student_roll` for `major` fund collection."""
+    doc_major = normalize_major(role_doc.get("major"))
+    if doc_major != major:
+        return False
+    if role_doc.get("active") is False:
+        return False
+    alloc_type = str(
+        role_doc.get("allocation_type")
+        or role_doc.get("category")
+        or role_doc.get("type")
+        or "fund"
+    ).strip().lower()
+    if alloc_type != "fund":
+        return False
+    role_kind = str(role_doc.get("role") or "ec").strip().lower()
+    if role_kind not in {"ec", "fund"}:
+        return False
+
+    raw_rolls = role_doc.get("rolls") if "rolls" in role_doc else role_doc.get("assigned_rolls")
+    if not isinstance(raw_rolls, (list, tuple, set)):
+        return False
+    for entry in raw_rolls:
+        if _normalize_roll_token_int(entry) == student_roll:
+            return True
+    return False
+
+
+def _role_is_valid_major_fund_ec(role_doc: dict, major: str) -> bool:
+    if normalize_major(role_doc.get("major")) != major:
+        return False
+    if role_doc.get("active") is False:
+        return False
+    alloc_type = str(
+        role_doc.get("allocation_type")
+        or role_doc.get("category")
+        or role_doc.get("type")
+        or "fund"
+    ).strip().lower()
+    if alloc_type != "fund":
+        return False
+    role_kind = str(role_doc.get("role") or "ec").strip().lower()
+    return role_kind in {"ec", "fund"}
+
+
+async def _resolve_ec_contact_label(
+    ec_id: int | None,
+    nickname: str,
+    *,
+    role_doc: dict | None,
+    student_by_tg_id: dict[int, dict],
+    ledger_by_ec_id: dict[int, dict],
+    ledger_by_nick: dict[str, dict],
+    bot,
+    ec_profile_cache: dict[int, dict[str, str]],
+) -> tuple[tuple[str, str], str]:
+    """Resolve display name & @username for a matched EC without exposing raw tg_id."""
+    cached = ec_profile_cache.get(ec_id) if ec_id is not None else None
+    if cached is not None:
+        display_name = cached["name"]
+        username = cached["username"]
+    else:
+        local_name = ""
+        local_username = ""
+
+        if role_doc:
+            local_name = _clean_ec_display_name(
+                role_doc.get("name") or role_doc.get("display_name") or role_doc.get("full_name"),
+                raw_id=ec_id,
+            )
+            local_username = _clean_tg_username(role_doc.get("tg_username") or role_doc.get("username"))
+
+        if ec_id is not None and ec_id in student_by_tg_id:
+            ec_stu = student_by_tg_id[ec_id]
+            if not local_name:
+                local_name = _clean_ec_display_name(ec_stu.get("name"), raw_id=ec_id)
+            if not local_username:
+                local_username = _clean_tg_username(ec_stu.get("tg_username") or ec_stu.get("username"))
+
+        if not local_username:
+            ledger = (ledger_by_ec_id.get(ec_id) if ec_id is not None else None) or (
+                ledger_by_nick.get(nickname.lower()) if nickname else None
+            )
+            if ledger:
+                cand_u = _clean_tg_username(ledger.get("username"))
+                if cand_u and (ec_id is None or cand_u != str(ec_id)):
+                    local_username = cand_u
+
+        chat_name = ""
+        chat_username = ""
+        if (not local_username or not local_name) and ec_id is not None and ec_id > 0 and bot is not None:
+            get_chat_fn = getattr(bot, "get_chat", None)
+            if callable(get_chat_fn):
+                try:
+                    chat = await get_chat_fn(ec_id)
+                    if not local_username:
+                        chat_username = _clean_tg_username(getattr(chat, "username", None))
+                    if not local_name:
+                        full = getattr(chat, "full_name", None)
+                        if not full:
+                            parts = [getattr(chat, "first_name", None), getattr(chat, "last_name", None)]
+                            full = " ".join(str(p).strip() for p in parts if p)
+                        chat_name = _clean_ec_display_name(full or getattr(chat, "title", None), raw_id=ec_id)
+                except Exception as exc:
+                    logger.warning("Could not fetch Telegram profile for EC %s during /remind: %s", ec_id, exc)
+
+        username = local_username or chat_username
+        display_name = local_name or chat_name or _clean_ec_display_name(nickname, raw_id=ec_id)
+
+        if ec_id is not None:
+            ec_profile_cache[ec_id] = {"name": display_name, "username": username}
+
+    dedupe_key = ("id", str(ec_id)) if ec_id is not None else ("name", f"{username.lower()}|{display_name.lower()}")
+    if username:
+        safe_uname = html.escape(username)
+        formatted = f"{html.escape(display_name)} (@{safe_uname})" if display_name else f"@{safe_uname}"
+    else:
+        label = html.escape(display_name) if display_name else "EC"
+        formatted = f"<a href='tg://user?id={ec_id}'>{label}</a>" if ec_id is not None and ec_id > 0 else label
+    return dedupe_key, formatted
+
+
+async def resolve_student_fund_ec_labels(
+    student: dict,
+    *,
+    major: str,
+    ec_roles_for_major: list[dict],
+    other_major_ec_ids: set[int],
+    student_by_tg_id: dict[int, dict],
+    ledger_by_ec_id: dict[int, dict],
+    ledger_by_nick: dict[str, dict],
+    bot=None,
+    ec_profile_cache: dict[int, dict[str, str]] | None = None,
+) -> list[str]:
+    """Return formatted HTML EC labels strictly matching this student's roll allocation in `major`."""
+    student_roll = extract_roll_number(student)
+    if student_roll == 9999 or student_roll < 1 or student_roll > 999:
+        return []
+
+    canonical_major = normalize_major(major)
+    if not canonical_major:
+        return []
+
+    if ec_profile_cache is None:
+        ec_profile_cache = {}
+
+    role_by_id: dict[int, dict] = {}
+    role_by_nick: dict[str, dict] = {}
+    for row in ec_roles_for_major:
+        if normalize_major(row.get("major")) != canonical_major:
+            continue
+        uid_val = row.get("user_id")
+        if uid_val is not None and not isinstance(uid_val, bool):
+            try:
+                role_by_id.setdefault(int(uid_val), row)
+            except (TypeError, ValueError):
+                pass
+        nick_val = str(row.get("nickname") or "").strip().lower().lstrip("@")
+        if nick_val:
+            role_by_nick.setdefault(nick_val, row)
+
+    matched_candidates: list[tuple[int | None, str, dict | None]] = []
+
+    # 1. Explicit discrete roll list on active major fund ec_roles docs (if used).
+    for row in ec_roles_for_major:
+        if _role_matches_student_roll(row, student_roll, canonical_major):
+            uid_raw = row.get("user_id")
+            try:
+                ec_uid = int(uid_raw) if uid_raw is not None else None
+            except (TypeError, ValueError):
+                ec_uid = None
+            nick = str(row.get("nickname") or "").strip().lstrip("@")
+            matched_candidates.append((ec_uid, nick, row))
+
+    # 2. Per-student allocation assigned via /assign_ec (`assigned_ec_id` / `assigned_ec`).
+    raw_ec_id = student.get("assigned_ec_id")
+    raw_ec_nick = str(student.get("assigned_ec") or "").strip().lstrip("@")
+    if raw_ec_nick.lower() in {"unassigned", "none", "null"}:
+        raw_ec_nick = ""
+
+    assigned_id: int | None = None
+    if raw_ec_id is not None and not isinstance(raw_ec_id, bool):
+        try:
+            assigned_id = int(raw_ec_id)
+        except (TypeError, ValueError):
+            assigned_id = None
+
+    if assigned_id is not None or raw_ec_nick:
+        matched_role = (
+            role_by_id.get(assigned_id) if assigned_id is not None else None
+        ) or (role_by_nick.get(raw_ec_nick.lower()) if raw_ec_nick else None)
+
+        # Reject if ec_roles explicitly marks this record inactive/non-fund or exclusively another major.
+        is_allowed = True
+        if matched_role is not None:
+            is_allowed = _role_is_valid_major_fund_ec(matched_role, canonical_major)
+            if is_allowed and assigned_id is None and matched_role.get("user_id") is not None:
+                try:
+                    assigned_id = int(matched_role["user_id"])
+                except (TypeError, ValueError):
+                    pass
+        elif assigned_id is not None and assigned_id in other_major_ec_ids:
+            is_allowed = False
+
+        if is_allowed:
+            matched_candidates.append((assigned_id, raw_ec_nick, matched_role))
+
+    labels: list[str] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for ec_uid, nick, rdoc in matched_candidates:
+        dkey, label = await _resolve_ec_contact_label(
+            ec_uid,
+            nick,
+            role_doc=rdoc,
+            student_by_tg_id=student_by_tg_id,
+            ledger_by_ec_id=ledger_by_ec_id,
+            ledger_by_nick=ledger_by_nick,
+            bot=bot,
+            ec_profile_cache=ec_profile_cache,
+        )
+        if dkey in seen_keys:
+            continue
+        seen_keys.add(dkey)
+        labels.append(label)
+
+    return labels
+
+
+def build_fund_reminder_text(
+    *,
+    major: str,
+    student_name: str,
+    fund_name: str,
+    target_amount: int,
+    paid: int,
+    remaining: int,
+    ec_labels: list[str] | None = None,
+) -> str:
+    """Build the HTML FUND REMINDER message, showing only matched roll-assigned EC(s) when present."""
+    ec_list = [label for label in (ec_labels or []) if label]
+    body_lines = [
+        f"🔔 <b>[{html.escape(major.upper())}] FUND REMINDER</b>",
+        "━━━━━━━━━━━━━━━━━━",
+        f"👤 အမည်: <b>{html.escape(str(student_name or 'Unknown'))}</b>",
+        f"🏷️ ရန်ပုံငွေ: <b>{html.escape(str(fund_name))}</b>",
+        "",
+        f"🎯 သတ်မှတ်ထားသော ပမာဏ: {target_amount:,} MMK",
+        f"📥 သွင်းပြီးထားသော ပမာဏ: {paid:,} MMK",
+        f"⚠️ <b>ထပ်မံသွင်းရန် လိုအပ်ငွေ: {remaining:,} MMK</b>",
+    ]
+    if len(ec_list) == 1:
+        body_lines.append(f"🧑‍💼 တာဝန်ခံ EC: {ec_list[0]}")
+        closing = "ကျေးဇူးပြု၍ သတ်မှတ်ရက်အတွင်း အထက်ပါ EC ထံ အမြန်ဆုံး ပေးသွင်းပေးပါရန် မေတ္တာရပ်ခံအပ်ပါသည်။"
+    elif len(ec_list) >= 2:
+        body_lines.append(f"🧑‍💼 တာဝန်ခံ EC: {', '.join(ec_list)}")
+        closing = "ကျေးဇူးပြု၍ သတ်မှတ်ရက်အတွင်း အထက်ပါ EC များထံ အမြန်ဆုံး ပေးသွင်းပေးပါရန် မေတ္တာရပ်ခံအပ်ပါသည်။"
+    else:
+        closing = "ကျေးဇူးပြု၍ သတ်မှတ်ရက်အတွင်း EC များထံအမြန်ဆုံး ပေးသွင်းပေးပါရန် မေတ္တာရပ်ခံအပ်ပါသည်။"
+
+    body_lines.extend([
+        "━━━━━━━━━━━━━━━━━━",
+        f"<i>{closing}</i>",
+    ])
+    return "\n".join(body_lines)
+
+
 async def remind_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     major = await get_user_major(user_id)
@@ -1049,8 +1340,16 @@ async def remind_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not raw_students:
         return await update.message.reply_text(f"⚠️ <b>[{major.upper()}]</b> Database တွင် ကျောင်းသားစာရင်း မရှိသေးပါ။", parse_mode=ParseMode.HTML)
 
+    student_by_tg_id: dict[int, dict] = {}
     unique_students = {}
     for st in raw_students:
+        for id_key in ("tg_id", "user_id"):
+            uid_val = st.get(id_key)
+            if uid_val is not None and not isinstance(uid_val, bool):
+                try:
+                    student_by_tg_id.setdefault(int(uid_val), st)
+                except (TypeError, ValueError):
+                    pass
         r_no = st.get("roll_no")
         if not r_no:
             continue
@@ -1060,6 +1359,50 @@ async def remind_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not existing or (not existing_has_id and has_id):
             unique_students[r_no] = st
 
+    # Load EC role & ledger metadata once per /remind invocation (strictly major-scoped).
+    canonical_major = normalize_major(major) or major
+    shared_db = get_db()
+    roles_db = shared_db if shared_db is not None else db
+    ec_roles_col = getattr(roles_db, "ec_roles", None)
+    all_roles = await ec_roles_col.find({}).to_list(length=None) if ec_roles_col is not None else []
+    ec_roles_for_major = [
+        row for row in all_roles
+        if normalize_major(row.get("major")) == canonical_major
+    ]
+    major_ec_ids: set[int] = set()
+    for row in ec_roles_for_major:
+        if row.get("user_id") is not None and not isinstance(row.get("user_id"), bool):
+            try:
+                major_ec_ids.add(int(row["user_id"]))
+            except (TypeError, ValueError):
+                pass
+    other_major_ec_ids: set[int] = set()
+    for row in all_roles:
+        rm = normalize_major(row.get("major"))
+        if rm and rm != canonical_major and row.get("user_id") is not None and not isinstance(row.get("user_id"), bool):
+            try:
+                uid_int = int(row["user_id"])
+                if uid_int not in major_ec_ids:
+                    other_major_ec_ids.add(uid_int)
+            except (TypeError, ValueError):
+                pass
+
+    ledger_by_ec_id: dict[int, dict] = {}
+    ledger_by_nick: dict[str, dict] = {}
+    ledgers_col = getattr(db, "ec_ledgers", None)
+    if ledgers_col is not None:
+        for ldoc in await ledgers_col.find(m_filter).to_list(length=None):
+            l_uid = ldoc.get("ec_id") or ldoc.get("user_id")
+            if l_uid is not None and not isinstance(l_uid, bool):
+                try:
+                    ledger_by_ec_id.setdefault(int(l_uid), ldoc)
+                except (TypeError, ValueError):
+                    pass
+            l_uname = _clean_tg_username(ldoc.get("username"))
+            if l_uname:
+                ledger_by_nick.setdefault(l_uname.lower(), ldoc)
+
+    ec_profile_cache: dict[int, dict[str, str]] = {}
     students = list(unique_students.values())
     await update.message.reply_text(f"⏳ <b>[{major.upper()}] {html.escape(str(fund_name))}</b> အတွက် သတိပေးစာ စတင်ပို့ဆောင်နေပါသည်...", parse_mode=ParseMode.HTML)
 
@@ -1083,14 +1426,25 @@ async def remind_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 failed_students.append(display_fail)
                 continue
 
-            remind_text = (
-                f"🔔 <b>[{major.upper()}] FUND REMINDER</b>\n━━━━━━━━━━━━━━━━━━\n"
-                f"👤 အမည်: <b>{html.escape(str(student.get('name') or 'Unknown'))}</b>\n"
-                f"🏷️ ရန်ပုံငွေ: <b>{html.escape(str(fund_name))}</b>\n\n"
-                f"🎯 သတ်မှတ်ထားသော ပမာဏ: {target_amount:,} MMK\n"
-                f"📥 သွင်းပြီးထားသော ပမာဏ: {paid:,} MMK\n"
-                f"⚠️ <b>ထပ်မံသွင်းရန် လိုအပ်ငွေ: {remaining:,} MMK</b>\n━━━━━━━━━━━━━━━━━━\n"
-                f"<i>ကျေးဇူးပြု၍ သတ်မှတ်ရက်အတွင်း EC များထံအမြန်ဆုံး ပေးသွင်းပေးပါရန် မေတ္တာရပ်ခံအပ်ပါသည်။</i>"
+            ec_labels = await resolve_student_fund_ec_labels(
+                student,
+                major=canonical_major,
+                ec_roles_for_major=ec_roles_for_major,
+                other_major_ec_ids=other_major_ec_ids,
+                student_by_tg_id=student_by_tg_id,
+                ledger_by_ec_id=ledger_by_ec_id,
+                ledger_by_nick=ledger_by_nick,
+                bot=context.bot,
+                ec_profile_cache=ec_profile_cache,
+            )
+            remind_text = build_fund_reminder_text(
+                major=major,
+                student_name=str(student.get("name") or "Unknown"),
+                fund_name=str(fund_name),
+                target_amount=target_amount,
+                paid=paid,
+                remaining=remaining,
+                ec_labels=ec_labels,
             )
 
             delivered = False
