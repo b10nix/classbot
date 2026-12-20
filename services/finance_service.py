@@ -577,6 +577,7 @@ async def record_student_payment(
 
     return True, "Success", {
         "internal_id": student.get("internal_id"),
+        "tg_id": student.get("tg_id") or student.get("user_id"),
         "name": student.get("name"),
         "roll_no": student.get("roll_no"),
         "major": student_major.upper(),
@@ -751,6 +752,7 @@ async def undo_student_payment(
         )
 
     return True, "Success", {
+        "tg_id": student.get("tg_id") or student.get("user_id"),
         "name": student.get("name"),
         "roll_no": student.get("roll_no"),
         "major": student_major.upper(),

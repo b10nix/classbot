@@ -1,5 +1,6 @@
 # handlers/finance/fund_admin.py
 
+import asyncio
 import html
 import logging
 import re
@@ -12,7 +13,14 @@ from telegram.constants import ParseMode
 
 from database.db import get_db
 from utils.auth import is_super_admin
-from services.major_service import get_user_major, is_major_authorized, normalize_major
+from services.major_service import get_user_major, is_major_authorized, normalize_major, resolve_ec_nick_by_id_in_major
+from services.payment_notification_service import (
+    build_payment_confirmed_dm,
+    build_payment_undone_dm,
+    format_actor_ec_label,
+    format_dm_status_line,
+    send_payment_notification_dm,
+)
 from services.roll_number_service import RollNumberError, CrossMajorAccessError, MAJOR_ALIASES
 from services.audit_service import log_audit, mm_timestamp
 from services.finance_service import (
@@ -577,6 +585,7 @@ async def fund_flow_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         amount = int(data["amount"])
         admin_name = update.effective_user.username or update.effective_user.first_name or str(update.effective_user.id)
         successes, failed = [], []
+        dm_targets = []
         eligible_items = data.get("eligible_students", [])
         requested_rolls = sorted({int(item["query_roll"]) for item in eligible_items})
         student_by_roll = {}
@@ -635,8 +644,41 @@ async def fund_flow_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 continue
             if ok and info:
                 successes.append(f"• <code>{_ff_html(info.get('roll_no') or item['roll'])}</code> — {_ff_html(info.get('name'))}: {amount:,} MMK")
+                dm_targets.append((
+                    info.get("tg_id") or student.get("tg_id") or student.get("user_id"),
+                    info.get("name") or student.get("name") or item.get("roll"),
+                    int(info.get("new_paid") or amount),
+                ))
             else:
                 failed.append((item["roll"], re.sub(r"<[^>]+>", "", str(err_msg or "မအောင်မြင်ပါ"))))
+
+        dm_statuses = []
+        if dm_targets:
+            fallback_nick = None
+            try:
+                fallback_nick = await resolve_ec_nick_by_id_in_major(update.effective_user.id, major)
+            except Exception:
+                logger.warning("Failed to resolve EC nickname for payment DM actor=%s", update.effective_user.id)
+            ec_label = format_actor_ec_label(update.effective_user, fallback_nick=fallback_nick)
+            fund_label = str(fund.get("fund_name") or fund.get("title") or data.get("fund_name") or data["fund_id"])
+            try:
+                target_amount = int(fund.get("target_amount") or 0)
+            except (TypeError, ValueError):
+                target_amount = 0
+            bot_obj = getattr(context, "bot", None)
+            for idx, (student_tg_id, student_name, total_paid) in enumerate(dm_targets):
+                if idx > 0:
+                    await asyncio.sleep(0.05)
+                dm_text = build_payment_confirmed_dm(
+                    student_name=str(student_name or "Student"),
+                    fund_label=fund_label,
+                    amount_added=amount,
+                    target_amount=target_amount,
+                    total_paid=total_paid,
+                    ec_label=ec_label,
+                )
+                dm_statuses.append(await send_payment_notification_dm(bot_obj, student_tg_id, dm_text))
+
         try:
             await log_audit(
                 db, major=major, actor_id=update.effective_user.id, action="batch_payment",
@@ -649,7 +691,11 @@ async def fund_flow_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             logger.exception("Audit log failed for batch payment")
         context.user_data.pop(_FLOW_KEY, None)
         total = len(successes) * amount
-        summary = ["✅ <b>Batch Payment ပြီးပါပြီ</b>", "━━━━━━━━━━━━━━━━━━", f"Fund: <b>{_ff_html(data.get('fund_name', data['fund_id']))}</b>", f"မှတ်တမ်းတင်ပြီး: <b>{len(successes)}</b> ယောက်", f"စုစုပေါင်း: <b>{total:,} MMK</b>", "", "<b>အောင်မြင်သောမှတ်တမ်းများ</b>"] + successes
+        summary = ["✅ <b>Batch Payment ပြီးပါပြီ</b>", "━━━━━━━━━━━━━━━━━━", f"Fund: <b>{_ff_html(data.get('fund_name', data['fund_id']))}</b>", f"မှတ်တမ်းတင်ပြီး: <b>{len(successes)}</b> ယောက်", f"စုစုပေါင်း: <b>{total:,} MMK</b>"]
+        dm_status_line = format_dm_status_line(dm_statuses)
+        if dm_status_line:
+            summary.append(dm_status_line)
+        summary.extend(["", "<b>အောင်မြင်သောမှတ်တမ်းများ</b>"] + successes)
         if failed:
             summary.extend(["", "<b>⚠️ မသိမ်းနိုင်/ကျော်ထားသော Roll များ</b>"] + [f"• <code>{_ff_html(roll)}</code> — {_ff_html(reason)}" for roll, reason in failed])
         chunks = _chunk_lines(summary, 3500)
@@ -704,9 +750,22 @@ async def undo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not ok:
         return await update.message.reply_text(err_msg, parse_mode=ParseMode.HTML)
 
+    info_major = str((info or {}).get("major") or major).lower()
+    db = get_db(major=info_major)
+    fund_doc = None
+    if db is not None:
+        try:
+            fund_doc = await db.funds.find_one({
+                "$and": [
+                    build_fund_major_filter(info_major),
+                    {"fund_id": re.compile(f"^{re.escape(fund_id)}$", re.IGNORECASE)},
+                ]
+            })
+        except Exception:
+            logger.warning("Failed to fetch fund metadata for undo DM (major=%s fund=%s)", info_major, fund_id)
+
     try:
-        db = get_db(major=info.get("major", major).lower())
-        await log_audit(db, major=info.get("major", major).lower(), actor_id=user_id,
+        await log_audit(db, major=info_major, actor_id=user_id,
                         action="payment_undo", entity_type="student_payment",
                         entity_id=f"{info.get('roll_no')}:{fund_id}", target_name=info.get("name"),
                         details={"reverted_amount": info.get("revert_amount", 0)},
@@ -714,13 +773,38 @@ async def undo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         logger.exception("Audit log failed for payment undo")
 
-    await update.message.reply_text(
+    fallback_nick = None
+    try:
+        fallback_nick = await resolve_ec_nick_by_id_in_major(user_id, info_major)
+    except Exception:
+        logger.warning("Failed to resolve EC nickname for undo DM actor=%s", user_id)
+    ec_label = format_actor_ec_label(update.effective_user, fallback_nick=fallback_nick)
+    fund_label = str((fund_doc or {}).get("fund_name") or (fund_doc or {}).get("title") or fund_id)
+    try:
+        target_amount = int((fund_doc or {}).get("target_amount") or 0)
+    except (TypeError, ValueError):
+        target_amount = 0
+    dm_text = build_payment_undone_dm(
+        student_name=str(info.get("name") or "Student"),
+        fund_label=fund_label,
+        undone_amount=int(info.get("revert_amount") or 0),
+        target_amount=target_amount,
+        current_paid=int(info.get("new_paid") or 0),
+        ec_label=ec_label,
+    )
+    dm_status = await send_payment_notification_dm(getattr(context, "bot", None), info.get("tg_id"), dm_text)
+    dm_status_line = format_dm_status_line([dm_status])
+
+    reply_text = (
         f"⏪ <b>[{_ff_html(info['major'])}] လုပ်ဆောင်ချက် ပြန်လည်ရုပ်သိမ်းပြီးပါပြီ (Undo)</b>\n━━━━━━━━━━━━━━━━━━\n"
         f"👤 ကျောင်းသား: {_ff_html(info['name'])} (<code>{_ff_html(info['roll_no'])}</code>)\n"
         f"🗑 ဖျက်လိုက်သော သွင်းငွေ: <b>{info['revert_amount']:,} MMK</b> <i>({_ff_html(info['tx_date'])})</i>\n"
-        f"💰 ယခု ကျန်ရှိငွေ: <b>{info['new_paid']:,} MMK</b>",
-        parse_mode=ParseMode.HTML
+        f"💰 ယခု ကျန်ရှိငွေ: <b>{info['new_paid']:,} MMK</b>"
     )
+    if dm_status_line:
+        reply_text += f"\n{dm_status_line}"
+
+    await update.message.reply_text(reply_text, parse_mode=ParseMode.HTML)
 
 
 async def setphone_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
