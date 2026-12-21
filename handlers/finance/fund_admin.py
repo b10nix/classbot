@@ -29,6 +29,7 @@ from services.finance_service import (
     find_student_by_roll_in_major,
     record_student_payment,
     undo_student_payment,
+    compute_payment_delta,
     get_paid_amount_for_fund,
     extract_roll_number,
     get_short_roll,
@@ -271,21 +272,39 @@ def _chunk_lines(lines: list[str], max_chars: int = 3300) -> list[str]:
 async def _show_pay_confirmation(query, context: ContextTypes.DEFAULT_TYPE, data: dict) -> None:
     eligible = data.get("eligible_students", [])
     amount = int(data.get("amount", 0))
-    if not eligible:
-        await query.edit_message_text("⚠️ Payment လုပ်နိုင်တဲ့ ကျောင်းသား မကျန်တော့ပါ။ ပြန်စရန် /pay ကို သုံးပါ။")
+    target_amount = int(data.get("target_amount", 0) or 0)
+    # Per-student delta: partial payers are topped up only to the target, so
+    # the batch total is the sum of actual deltas, not amount * headcount.
+    payable, full_paid = [], []
+    for st in eligible:
+        current_paid = int(st.get("current_paid", 0) or 0)
+        delta = compute_payment_delta(current_paid, amount, target_amount)
+        if delta > 0:
+            payable.append({**st, "current_paid": current_paid, "delta": delta})
+        else:
+            full_paid.append({"roll": st["roll"], "reason": f"အရင်က {current_paid:,} MMK အပြည့်ပေးပြီးသား"})
+    skipped = list(data.get("skipped", [])) + full_paid
+    if not payable:
+        details = "\n".join(f"• {x['roll']}: {x['reason']}" for x in skipped[:25])
+        await query.edit_message_text("⚠️ Payment လုပ်နိုင်သူ မရှိပါ။\n" + details + "\n/pay နဲ့ ပြန်စပါ။")
         context.user_data.pop(_FLOW_KEY, None)
         return
-    lines = [f"<b>Payment Confirmation</b>", "━━━━━━━━━━━━━━━━━━"]
-    lines.append(f"🏛 Major: <b>{data['major'].upper()}</b>")
-    lines.append(f"💰 Fund: <b>{_ff_html(data['fund_name'])}</b>")
-    lines.append(f"👤 လက်ခံသူ EC: <b>{_ff_html(data.get('receiver_name') or 'သင်ကိုယ်တိုင်')}</b>")
-    lines.append(f"👥 ကျောင်းသား: <b>{len(eligible)}</b> ယောက်")
-    lines.append(f"💵 တစ်ယောက်လျှင်: <b>{amount:,} MMK</b>")
-    lines.append(f"🧮 စုစုပေါင်း: <b>{amount * len(eligible):,} MMK</b>")
-    lines.append("")
-    for st in eligible:
-        lines.append(f"• <code>{_ff_html(st['roll'])}</code> — {_ff_html(st['name'])}")
-    skipped = data.get("skipped", [])
+    total = sum(st["delta"] for st in payable)
+    head_lines = ["<b>Payment Confirmation</b>", "━━━━━━━━━━━━━━━━━━"]
+    head_lines.append(f"🏛 Major: <b>{data['major'].upper()}</b>")
+    head_lines.append(f"💰 Fund: <b>{_ff_html(data['fund_name'])}</b>")
+    head_lines.append(f"👤 လက်ခံသူ EC: <b>{_ff_html(data.get('receiver_name') or 'သင်ကိုယ်တိုင်')}</b>")
+    head_lines.append(f"👥 ကျောင်းသား: <b>{len(payable)}</b> ယောက်")
+    head_lines.append(f"💵 တောင်းခံပမာဏ (တစ်ယောက်လျှင် အများဆုံး): <b>{amount:,} MMK</b>")
+    if target_amount > 0:
+        head_lines.append(f"🎯 Fund target: <b>{target_amount:,} MMK</b> (Partial ပေးထားသူများကို ကျန်ငွေအထိသာ ဖြည့်ပါမည်)")
+    head_lines.append(f"🧮 စုစုပေါင်း ကောက်ခံမည့်ငွေ: <b>{total:,} MMK</b>")
+    student_lines = [
+        f"• <code>{_ff_html(st['roll'])}</code> — {_ff_html(st['name'])}: "
+        f"+{st['delta']:,} MMK ({st['current_paid']:,} → {st['current_paid'] + st['delta']:,} MMK)"
+        for st in payable
+    ]
+    lines = head_lines + [""] + student_lines
     if skipped:
         lines.extend(["", "<b>⚠️ ကျော်ထားသော roll များ</b>"])
         for item in skipped[:50]:
@@ -295,8 +314,7 @@ async def _show_pay_confirmation(query, context: ContextTypes.DEFAULT_TYPE, data
     text = "\n".join(lines)
     # Usually one message is enough; split the student list if it approaches Telegram's limit.
     if len(text) > 3900:
-        head = "\n".join(lines[:8])
-        student_lines = [f"• <code>{_ff_html(st['roll'])}</code> — {_ff_html(st['name'])}" for st in eligible]
+        head = "\n".join(head_lines)
         chunks = _chunk_lines(student_lines)
         await query.edit_message_text(head + "\n\n<b>ကျောင်းသားစာရင်း</b> (အောက်တွင် ဆက်လက်ဖော်ပြထားသည်)", parse_mode=ParseMode.HTML)
         for chunk in chunks:
@@ -375,10 +393,13 @@ async def fund_flow_text_handler(update: Update, context: ContextTypes.DEFAULT_T
                 skipped.append({"roll": roll, "reason": "ကျောင်းသား မတွေ့ပါ"})
                 continue
             existing = _amount_of_student_fund(student, data["fund_id"])
-            if existing > 0:
-                skipped.append({"roll": roll, "reason": f"အရင်က {existing:,} MMK မှတ်တမ်းရှိပြီးသား"})
+            fund_target = int(fund.get("target_amount", 0) or 0)
+            if fund_target > 0 and existing >= fund_target:
+                skipped.append({"roll": roll, "reason": f"အရင်က {existing:,} MMK အပြည့်ပေးပြီးသား"})
                 continue
-            eligible.append({"roll": get_short_roll(student), "query_roll": roll, "name": student.get("name") or "Unknown"})
+            # Partial payers stay eligible: they will be topped up only to
+            # the remaining balance at preview/commit time.
+            eligible.append({"roll": get_short_roll(student), "query_roll": roll, "name": student.get("name") or "Unknown", "current_paid": existing})
         data.update({"eligible_students": eligible, "skipped": skipped, "fund_name": fund.get("fund_name") or fund.get("title") or data["fund_id"], "target_amount": int(fund.get("target_amount", 0) or 0)})
         data["step"] = "amount_choice"
         amount = data["target_amount"]
@@ -387,7 +408,7 @@ async def fund_flow_text_handler(update: Update, context: ContextTypes.DEFAULT_T
             rows.append([InlineKeyboardButton(f"✅ Fund amount ({amount:,} MMK)", callback_data=f"{_FLOW_PREFIX}defaultamount")])
         rows.append([InlineKeyboardButton("✏️ Amount ကိုယ်တိုင်ထည့်မယ်", callback_data=f"{_FLOW_PREFIX}customamount")])
         rows.append([InlineKeyboardButton("⬅️ Back", callback_data=f"{_FLOW_PREFIX}back"), InlineKeyboardButton("✖️ Cancel", callback_data=f"{_FLOW_PREFIX}cancel")])
-        result = f"✅ စစ်ဆေးပြီးပါပြီ။\n\nသိမ်းနိုင်မယ့် ကျောင်းသား: <b>{len(eligible)}</b> ယောက်\nကျော်ထားမယ့် Roll: <b>{len(skipped)}</b> ခု\n\nအားလုံးအတွက် amount တူညီပါမယ်။ Amount ရွေးပါ။"
+        result = f"✅ စစ်ဆေးပြီးပါပြီ။\n\nသိမ်းနိုင်မယ့် ကျောင်းသား: <b>{len(eligible)}</b> ယောက်\nကျော်ထားမယ့် Roll: <b>{len(skipped)}</b> ခု\n\nPartial ပေးထားသူများကို Fund target ကျန်ငွေအထိသာ ဖြည့်ပါမည်။ Amount ရွေးပါ။"
         if not eligible:
             context.user_data.pop(_FLOW_KEY, None)
             details = "\n".join(f"• {x['roll']}: {x['reason']}" for x in skipped[:25])
@@ -404,6 +425,7 @@ async def fund_flow_text_handler(update: Update, context: ContextTypes.DEFAULT_T
             context.user_data.pop(_FLOW_KEY, None)
             return await update.message.reply_text("⚠️ ဒီ Fund က Active မဖြစ်တော့ပါ။ `/pay` မှာ ပြန်ရွေးပါ။")
         data["fund_name"] = fund.get("fund_name") or fund.get("title") or data["fund_id"]
+        data["target_amount"] = int(fund.get("target_amount", 0) or 0)
         data["receiver_name"] = update.effective_user.username or update.effective_user.first_name
         data["step"] = "amount_choice"
         class _FakeQuery:
@@ -562,6 +584,8 @@ async def fund_flow_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         if not fund or fund.get("status", "active") != "active":
             context.user_data.pop(_FLOW_KEY, None)
             return await query.edit_message_text("⚠️ Fund က Active မဖြစ်တော့ပါ။")
+        data["target_amount"] = int(fund.get("target_amount", 0) or 0)
+        data["amount"] = data["target_amount"]
         data["step"] = "confirm_payment"
         return await _show_pay_confirmation(query, context, data)
 
@@ -583,8 +607,13 @@ async def fund_flow_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             context.user_data.pop(_FLOW_KEY, None)
             return await query.edit_message_text("⚠️ Fund က Active မဖြစ်တော့တဲ့အတွက် payment မသိမ်းခဲ့ပါ။")
         amount = int(data["amount"])
+        try:
+            fund_target_amount = int(fund.get("target_amount") or 0)
+        except (TypeError, ValueError):
+            fund_target_amount = 0
         admin_name = update.effective_user.username or update.effective_user.first_name or str(update.effective_user.id)
         successes, failed = [], []
+        total_collected = 0
         dm_targets = []
         eligible_items = data.get("eligible_students", [])
         requested_rolls = sorted({int(item["query_roll"]) for item in eligible_items})
@@ -625,9 +654,12 @@ async def fund_flow_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             if not student:
                 failed.append((item["roll"], "ကျောင်းသားကို ပြန်ရှာမတွေ့ပါ"))
                 continue
+            # Commit-time re-check against the latest DB state: cap at the
+            # remaining balance, skip anyone already fully paid (double-tap
+            # or another EC recorded first) instead of overcharging.
             existing = _amount_of_student_fund(student, data["fund_id"])
-            if existing > 0:
-                failed.append((item["roll"], "confirmation မတိုင်ခင် payment ရှိလာသောကြောင့် ကျော်ထားသည်"))
+            if compute_payment_delta(existing, amount, fund_target_amount) <= 0:
+                failed.append((item["roll"], f"အရင်က {existing:,} MMK အပြည့်ပေးပြီးသား"))
                 continue
             try:
                 ok, err_msg, info = await record_student_payment(
@@ -637,17 +669,26 @@ async def fund_flow_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
                     responsible_ec_id=(fund.get("manager_user_id") if fund.get("assignment_mode") == "single_manager" else student.get("assigned_ec_id")),
                     responsible_ec_name=(fund.get("managed_by") if fund.get("assignment_mode") == "single_manager" else (student.get("assigned_ec") or "unassigned")),
                     fund_semester=fund.get("semester"),
+                    target_amount=fund_target_amount,
                 )
             except Exception:
                 logger.exception("Batch payment write failed for major=%s fund=%s roll=%s", major, data["fund_id"], item["roll"])
                 failed.append((item["roll"], "Database မှတ်တမ်းသိမ်းရာတွင် error ဖြစ်သည်။ အောင်မြင်ပြီးသားစာရင်းများကို မဖျက်ထားပါ။"))
                 continue
             if ok and info:
-                successes.append(f"• <code>{_ff_html(info.get('roll_no') or item['roll'])}</code> — {_ff_html(info.get('name'))}: {amount:,} MMK")
+                delta = int(info.get("amount") or 0)
+                previous_paid = int(info.get("previous_paid", existing) or 0)
+                new_paid = int(info.get("new_paid") or (previous_paid + delta))
+                total_collected += delta
+                successes.append(
+                    f"• <code>{_ff_html(info.get('roll_no') or item['roll'])}</code> — {_ff_html(info.get('name'))}: "
+                    f"+{delta:,} MMK ({previous_paid:,} → {new_paid:,} MMK)"
+                )
                 dm_targets.append((
                     info.get("tg_id") or student.get("tg_id") or student.get("user_id"),
                     info.get("name") or student.get("name") or item.get("roll"),
-                    int(info.get("new_paid") or amount),
+                    new_paid,
+                    delta,
                 ))
             else:
                 failed.append((item["roll"], re.sub(r"<[^>]+>", "", str(err_msg or "မအောင်မြင်ပါ"))))
@@ -666,13 +707,13 @@ async def fund_flow_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             except (TypeError, ValueError):
                 target_amount = 0
             bot_obj = getattr(context, "bot", None)
-            for idx, (student_tg_id, student_name, total_paid) in enumerate(dm_targets):
+            for idx, (student_tg_id, student_name, total_paid, delta_added) in enumerate(dm_targets):
                 if idx > 0:
                     await asyncio.sleep(0.05)
                 dm_text = build_payment_confirmed_dm(
                     student_name=str(student_name or "Student"),
                     fund_label=fund_label,
-                    amount_added=amount,
+                    amount_added=delta_added,
                     target_amount=target_amount,
                     total_paid=total_paid,
                     ec_label=ec_label,
@@ -684,13 +725,13 @@ async def fund_flow_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 db, major=major, actor_id=update.effective_user.id, action="batch_payment",
                 entity_type="fund", entity_id=data.get("fund_id"), target_name=data.get("fund_name"),
                 details={"success_count": len(successes), "failed_count": len(failed),
-                         "amount_each": amount, "total_amount": len(successes) * amount,
+                         "amount_each": amount, "total_amount": total_collected,
                          "received_by": update.effective_user.id}, semester=fund.get("semester")
             )
         except Exception:
             logger.exception("Audit log failed for batch payment")
         context.user_data.pop(_FLOW_KEY, None)
-        total = len(successes) * amount
+        total = total_collected
         summary = ["✅ <b>Batch Payment ပြီးပါပြီ</b>", "━━━━━━━━━━━━━━━━━━", f"Fund: <b>{_ff_html(data.get('fund_name', data['fund_id']))}</b>", f"မှတ်တမ်းတင်ပြီး: <b>{len(successes)}</b> ယောက်", f"စုစုပေါင်း: <b>{total:,} MMK</b>"]
         dm_status_line = format_dm_status_line(dm_statuses)
         if dm_status_line:

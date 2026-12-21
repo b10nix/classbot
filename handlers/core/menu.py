@@ -327,6 +327,7 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "• <code>/allocate &lt;username_or_id&gt; &lt;amount&gt;</code> — Finance collection allocation ချိန်ညှိရန်\n"
                 "• <code>/ecstat</code> — EC finance dashboard/list ကြည့်ရန်\n"
                 "• <code>/me</code> — မိမိ EC dashboard ကြည့်ရန်"
+                "\n• <code>/fundme</code> — ကိုယ့်တာဝန်ကျ ကျောင်းသားများ၏ Paid/Partial/Unpaid roll စာရင်း ကြည့်ရန်"
             )
             return await _show_page(query, "👥 EC OPS // STUDENT TOOLS", body, back_to="menu_ec", back_label="⬅️ EC Center")
 

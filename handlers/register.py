@@ -87,6 +87,7 @@ from handlers.finance.finance_tools import (
     ecstat_cmd, ecstat_callback, export_finance_report
 )
 from handlers.finance.nuke_approval import nuke_funds_cmd, nuke_approval_callback
+from handlers.finance.fundme import fundme_cmd, fundme_callback
 from handlers.finance.fund_selection import (
     undo_cmd, archive_fund_cmd, unarchive_fund_cmd, report_cmd, fundstat_cmd,
     remind_cmd, export_fund_cmd, fund_selection_callback,
@@ -465,6 +466,8 @@ def register_all_handlers(app):
     
     app.add_handler(CommandHandler("spend", spend_cmd))
     app.add_handler(CommandHandler("me", ec_me))
+    app.add_handler(CommandHandler("fundme", fundme_cmd))
+    app.add_handler(CallbackQueryHandler(fundme_callback, pattern=r"^fme:"))
     app.add_handler(CommandHandler("nuke", nuke_funds_cmd))
     app.add_handler(CallbackQueryHandler(nuke_approval_callback, pattern=r"^nuke:"))
     app.add_handler(CallbackQueryHandler(fund_selection_callback, pattern=r"^finpick:"))
