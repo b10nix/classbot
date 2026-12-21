@@ -107,7 +107,7 @@ All finance operations are Major-scoped and permission-checked.
 | `/exportfund` | `/exportfund [FundID]` | Major EC / Super Admin | Export a fund's paid/unpaid breakdown as an Excel (`.xlsx`) workbook. |
 | `/export_finance` | `/export_finance` | Major EC / Super Admin | Export Major income and expense ledger as a CSV file. |
 | `/semhistory` | `/semhistory` | Major EC / Super Admin | Browse archived semester finance summaries via inline buttons. |
-| `/collect` | `/collect` | Major EC / Super Admin (DM) | Interactive wizard to create an opt-in collection (event/shirt/trip) and publish a join button to the Major's bound channel. |
+| `/collect` | `/collect` | Major EC / Super Admin (DM) | Interactive wizard to create an opt-in collection (event/shirt/trip) and publish a join button to the Major's bound channel (or fall back automatically to the Major's configured Group Chat if no channel is set). |
 | `/collection` | `/collection` | Major EC / Super Admin | Manage opt-in collections (view participants, quick-pay, edit price/deadline, close, remind) via inline dashboard. |
 | `/setchannel` | `/setchannel <channel_id>` or `/setchannel <major> <channel_id>` (Super Admin) | Major EC / Super Admin | Bind a Telegram Channel ID (`-100...`, where bot is Admin) for `/collect` posts. |
 
@@ -116,6 +116,7 @@ All finance operations are Major-scoped and permission-checked.
 | Command | Usage | Access | Description |
 |---|---|---|---|
 | `/list` | `/list` | Major EC / Super Admin | View registered vs. unregistered roll numbers; prompts for official total student count if not yet set for the semester. |
+| `/relist` | `/relist <new_total>` (EC) or `/relist [major] [new_total]` (Super Admin) | Major EC / Super Admin | View or safely update `list_total_students` (1–999) for the active semester/year after inline preview confirmation, blocking reductions below active students or occupied/reserved rolls. |
 | `/hostel` | `/hostel` | Major EC / Super Admin | List students who reside in hostels. |
 | `/setphone` | `/setphone <RollNo> <Phone>` | Major EC / Super Admin | Update a student's registered phone number. |
 | `/settg` | `/settg <RollNo> <Username>` | Major EC / Super Admin | Link or update a student's Telegram username. |

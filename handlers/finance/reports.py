@@ -6,17 +6,22 @@ import csv
 import re
 import logging
 import html
-from datetime import datetime, timezone
+import secrets
+from datetime import datetime, timedelta, timezone
 from telegram import Update, InputFile, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes, ConversationHandler
 from telegram.constants import ParseMode
-from telegram.error import RetryAfter
+from telegram.error import RetryAfter, TelegramError
 
 from database.db import get_db
 from utils.auth import is_super_admin
 from utils.constants import MAJORS
 from services.audit_service import log_audit
-from services.major_service import get_user_major, is_major_authorized
+from services.major_service import get_user_major, is_major_authorized, normalize_major
+from services.roll_mapping_service import (
+    load_active_reserved_rolls,
+    load_active_roster,
+)
 from services.roll_number_service import normalize_semester_input, parse_roll_number, RollNumberError
 from services.finance_service import (
     build_major_filter,
@@ -200,7 +205,7 @@ async def list_receive_total(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return ConversationHandler.END
 
     raw_value = (update.effective_message.text or "").strip()
-    if not raw_value.isdigit():
+    if not raw_value.isascii() or not raw_value.isdigit():
         await update.effective_message.reply_text(
             "⚠️ ကျောင်းသားဦးရေကို ဂဏန်းနဲ့ပဲ ထည့်ပါ။ ဥပမာ 75။\n/cancel ဖြင့် ပယ်ဖျက်နိုင်ပါတယ်။"
         )
@@ -354,6 +359,486 @@ async def _show_list_report(update, context, major: str, db, settings: dict, exp
             "ℹ️ Database ထဲမှာ မရှိသေးတဲ့ ကျောင်းသားတွေရဲ့ အမည်ကို စုစုပေါင်းဦးရေတစ်ခုတည်းနဲ့ မသိနိုင်ပါ။ "
             "လက်ရှိပြထားတာက register မတွေ့သေးတဲ့ Roll No. များဖြစ်ပါတယ်။ အမည်နဲ့ပါ သိချင်ရင် Official Student Roll List ကို ထည့်သွင်းဖို့လိုပါတယ်။"
         )
+
+
+# ================= 🔢 ကျောင်းသားဦးရေ ပြန်လည်သတ်မှတ်ရန် (/relist) =================
+_RELIST_PREVIEW_TTL_SECONDS = 1800
+
+
+def _relist_usage_html(is_sa: bool) -> str:
+    msg = (
+        "🔢 <b>/relist — Update Official Student Count</b>\n\n"
+        "<b>အသုံးပြုနည်း:</b>\n"
+        "• <code>/relist &lt;new_total&gt;</code> — မိမိ Major ၏ စုစုပေါင်းကျောင်းသားဦးရေ ပြင်ဆင်ရန်\n"
+    )
+    if is_sa:
+        msg += (
+            "• <code>/relist [major]</code> — လက်ရှိ သတ်မှတ်ထားသော ဦးရေ ကြည့်ရန်\n"
+            "• <code>/relist &lt;major&gt; &lt;new_total&gt;</code> — သက်ဆိုင်ရာ Major ၏ ဦးရေ ပြင်ဆင်ရန်\n"
+        )
+    msg += "\n<i>ခွင့်ပြုထားသော ပမာဏ: 1 – 999 (Preview ပြပြီး Confirm လုပ်မှသာ သိမ်းပါမည်)</i>"
+    return msg
+
+
+async def _collect_relist_state(db, major: str) -> dict:
+    """Load fresh academic settings, active roster count, highest roll, and reserved positions."""
+    settings = await db.academic_settings.find_one({"major": major}) or {"major": major}
+    active_semester = _semester_key(settings.get("current_semester"))
+    active_year = _year_key(settings.get("academic_year"))
+    old_total = _expected_count_matches_context(settings)
+
+    if isinstance(active_semester, int):
+        active_roster = await load_active_roster(db, major, active_semester)
+    else:
+        raw_students = await db.student_info.find(build_major_filter(major)).to_list(length=None)
+        active_roster = [
+            student for student in raw_students
+            if student.get("status") != "transferred"
+            and _student_matches_semester(student, active_semester)
+        ]
+
+    active_count = len(active_roster)
+    occupied_rolls = [
+        roll for student in active_roster
+        if (roll := extract_roll_number(student)) != 9999 and 1 <= roll <= 999
+    ]
+    highest_occupied_roll = max(occupied_rolls) if occupied_rolls else 0
+
+    reserved_docs: list[dict] = []
+    if isinstance(active_semester, int) and active_year is not None:
+        reserved_docs = await load_active_reserved_rolls(db, major, active_semester, active_year)
+    else:
+        reserved_col = getattr(db, "reserved_rolls", None)
+        if reserved_col is not None:
+            query: dict = {"major": major, "status": "active"}
+            if active_semester is not None:
+                query["semester"] = active_semester
+            if active_year is not None:
+                query["academic_year"] = active_year
+            reserved_docs = await reserved_col.find(query).to_list(length=None)
+
+    reserved_rolls = sorted({
+        int(row["roll_number"]) for row in reserved_docs
+        if row.get("roll_number") is not None
+    })
+    highest_reserved_roll = max(reserved_rolls) if reserved_rolls else 0
+    min_allowed_total = max(active_count, highest_occupied_roll, highest_reserved_roll)
+
+    return {
+        "settings": settings,
+        "semester": active_semester,
+        "academic_year": active_year,
+        "old_total": old_total,
+        "active_count": active_count,
+        "highest_occupied_roll": highest_occupied_roll,
+        "reserved_rolls": reserved_rolls,
+        "highest_reserved_roll": highest_reserved_roll,
+        "min_allowed_total": min_allowed_total,
+    }
+
+
+def _format_relist_delta(old_total: int | None, new_total: int) -> str:
+    if old_total is None:
+        return "New"
+    diff = new_total - old_total
+    return f"{diff:+d}"
+
+
+async def _parse_relist_args(args: list[str], user_id: int) -> tuple[str | None, int | None, str | None]:
+    is_sa = is_super_admin(user_id)
+    if not args:
+        major = await get_user_major(user_id)
+        if not major or not await is_major_authorized(user_id, major):
+            return None, None, "⛔ သက်ဆိုင်ရာ Major EC သို့မဟုတ် Super Admin များသာ /relist ကို အသုံးပြုနိုင်ပါသည်။"
+        return major, None, None
+
+    if len(args) == 1:
+        tok = args[0].strip()
+        parsed_major = normalize_major(tok)
+        if parsed_major:
+            if not is_sa:
+                assigned = await get_user_major(user_id)
+                if parsed_major != assigned or not await is_major_authorized(user_id, parsed_major):
+                    return None, None, (
+                        f"⛔ သင်သည် <b>[{html.escape(parsed_major.upper())}]</b> Major အတွက် /relist လုပ်ပိုင်ခွင့် မရှိပါ။"
+                    )
+            elif not await is_major_authorized(user_id, parsed_major):
+                return None, None, "⛔ ခွင့်ပြုချက် မရှိပါ။"
+            return parsed_major, None, None
+
+        major = await get_user_major(user_id)
+        if not major or not await is_major_authorized(user_id, major):
+            return None, None, "⛔ သက်ဆိုင်ရာ Major EC သို့မဟုတ် Super Admin များသာ /relist ကို အသုံးပြုနိုင်ပါသည်။"
+        if not re.fullmatch(r"[+-]?\d+", tok, re.ASCII):
+            return None, None, (
+                f"❌ <code>{html.escape(tok)}</code> သည် မှန်ကန်သော Major code သို့မဟုတ် ကျောင်းသားဦးရေ မဟုတ်ပါ။\n\n"
+                + _relist_usage_html(is_sa)
+            )
+        new_total = int(tok)
+        if not 1 <= new_total <= 999:
+            return None, None, "❌ ကျောင်းသားဦးရေသည် <code>1</code> မှ <code>999</code> အတွင်း ဖြစ်ရပါမည်။"
+        return major, new_total, None
+
+    if len(args) == 2:
+        raw_major, raw_total = args[0].strip(), args[1].strip()
+        parsed_major = normalize_major(raw_major)
+        if not parsed_major:
+            return None, None, (
+                f"❌ Major code <code>{html.escape(raw_major)}</code> မမှန်ပါ။ "
+                "CEIT, EC, EP, CIVIL, MECH, MC, ARCHI ထဲမှ ရွေးပါ။"
+            )
+        if not is_sa:
+            assigned = await get_user_major(user_id)
+            if parsed_major != assigned or not await is_major_authorized(user_id, parsed_major):
+                return None, None, (
+                    f"⛔ သင်သည် <b>[{html.escape(parsed_major.upper())}]</b> Major အတွက် /relist လုပ်ပိုင်ခွင့် မရှိပါ။"
+                )
+        elif not await is_major_authorized(user_id, parsed_major):
+            return None, None, "⛔ ခွင့်ပြုချက် မရှိပါ။"
+
+        if not re.fullmatch(r"[+-]?\d+", raw_total, re.ASCII):
+            return None, None, (
+                f"❌ ကျောင်းသားဦးရေ <code>{html.escape(raw_total)}</code> သည် ဂဏန်းအပြည့် မဟုတ်ပါ။"
+            )
+        new_total = int(raw_total)
+        if not 1 <= new_total <= 999:
+            return None, None, "❌ ကျောင်းသားဦးရေသည် <code>1</code> မှ <code>999</code> အတွင်း ဖြစ်ရပါမည်။"
+        return parsed_major, new_total, None
+
+    if not await is_major_authorized(user_id):
+        return None, None, "⛔ သက်ဆိုင်ရာ Major EC သို့မဟုတ် Super Admin များသာ /relist ကို အသုံးပြုနိုင်ပါသည်။"
+    return None, None, _relist_usage_html(is_sa)
+
+
+async def relist_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """View or safely update `list_total_students` for a major with preview confirmation."""
+    message = update.effective_message
+    user = update.effective_user
+    if message is None or user is None:
+        return
+
+    major, new_total, err_html = await _parse_relist_args(list(context.args or []), user.id)
+    if err_html or not major:
+        await message.reply_text(err_html or "⛔ ခွင့်ပြုချက် မရှိပါ။", parse_mode=ParseMode.HTML)
+        return
+
+    db = get_db(major=major)
+    if db is None:
+        await message.reply_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
+        return
+
+    state = await _collect_relist_state(db, major)
+    sem_label = str(state["semester"]) if state["semester"] is not None else "Not Set"
+    year_label = str(state["academic_year"] or "Not Set")
+    old_total = state["old_total"]
+    old_label = str(old_total) if old_total is not None else "မသတ်မှတ်ရသေး (/list)"
+    res_label = (
+        ", ".join(f"{r:02d}" for r in state["reserved_rolls"])
+        if state["reserved_rolls"] else "မရှိပါ"
+    )
+
+    if new_total is None:
+        is_sa = is_super_admin(user.id)
+        update_hint = (
+            f"<code>/relist {html.escape(major)} &lt;new_total&gt;</code>"
+            if is_sa else
+            "<code>/relist &lt;new_total&gt;</code>"
+        )
+        await message.reply_text(
+            f"📊 <b>[{html.escape(major.upper())}] OFFICIAL STUDENT COUNT</b>\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"📚 Semester: <b>{html.escape(sem_label)}</b> · 🗓 Academic Year: <b>{html.escape(year_label)}</b>\n"
+            f"🎓 Expected Total (<code>/list</code>): <b>{html.escape(old_label)}</b>\n"
+            f"👥 Active Students: <b>{state['active_count']}</b>\n"
+            f"🔢 Highest Occupied Roll: <code>{state['highest_occupied_roll']:02d}</code>\n"
+            f"🔒 Active Reserved Rolls: <code>{html.escape(res_label)}</code>\n\n"
+            f"ပြင်ဆင်လိုပါက: {update_hint}",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if new_total < state["min_allowed_total"]:
+        reasons: list[str] = []
+        if new_total < state["active_count"]:
+            reasons.append(f"• Active Students: <b>{state['active_count']}</b>")
+        if new_total < state["highest_occupied_roll"]:
+            reasons.append(f"• Highest Occupied Roll: <code>{state['highest_occupied_roll']:02d}</code>")
+        if new_total < state["highest_reserved_roll"]:
+            reasons.append(f"• Highest Reserved Roll: <code>{state['highest_reserved_roll']:02d}</code>")
+        await message.reply_text(
+            f"🚫 <b>[{html.escape(major.upper())}] /relist Blocked</b>\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"တောင်းဆိုထားသော ဦးရေ (<b>{new_total}</b>) သည် လက်ရှိ Active/Reserved roll များထက် နည်းနေပါသည်-\n"
+            + "\n".join(reasons)
+            + f"\n🔒 Active Reserved Rolls: <code>{html.escape(res_label)}</code>\n\n"
+            f"👉 အနည်းဆုံး <b>{state['min_allowed_total']}</b> သို့မဟုတ် ၎င်းထက်ကြီးသော ဂဏန်းကိုသာ သတ်မှတ်နိုင်ပါသည်။",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if old_total is not None and new_total == old_total:
+        await message.reply_text(
+            f"ℹ️ <b>[{html.escape(major.upper())}]</b> Expected Total သည် လက်ရှိကတည်းက "
+            f"<b>{old_total}</b> ဖြစ်နေပါသည်။ ပြောင်းလဲရန် မလိုအပ်ပါ။",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    token = secrets.token_hex(8)
+    now = datetime.now(timezone.utc)
+    preview_doc = {
+        "_id": token,
+        "token": token,
+        "mode": "relist",
+        "actor_id": int(user.id),
+        "major": major,
+        "semester": state["semester"],
+        "academic_year": state["academic_year"],
+        "old_total": old_total,
+        "new_total": new_total,
+        "active_count": state["active_count"],
+        "highest_occupied_roll": state["highest_occupied_roll"],
+        "highest_reserved_roll": state["highest_reserved_roll"],
+        "reserved_rolls": list(state["reserved_rolls"]),
+        "status": "pending",
+        "created_at": now,
+        "expires_at": now + timedelta(seconds=_RELIST_PREVIEW_TTL_SECONDS),
+    }
+    await db.roll_operation_previews.insert_one(preview_doc)
+
+    delta_str = _format_relist_delta(old_total, new_total)
+    old_display = str(old_total) if old_total is not None else "Unset"
+    reserved_line = (
+        f"\n🔒 Active Reserved Rolls: <code>{html.escape(res_label)}</code>"
+        if state["reserved_rolls"] else ""
+    )
+    kb = InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ Confirm", callback_data=f"rl:ok:{token}"),
+        InlineKeyboardButton("❌ Cancel", callback_data=f"rl:c:{token}"),
+    ]])
+    await message.reply_text(
+        f"🔢 <b>RELIST PREVIEW</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"🏛 Major: <b>{html.escape(major.upper())}</b>\n"
+        f"📚 Semester: <b>{html.escape(sem_label)}</b>\n"
+        f"🗓 Academic Year: <b>{html.escape(year_label)}</b>\n\n"
+        f"🎓 Total Count: <b>{html.escape(old_display)} → {new_total}</b> (<code>{html.escape(delta_str)}</code>)\n"
+        f"👥 Active Students: <b>{state['active_count']}</b>\n"
+        f"🔢 Highest Occupied Roll: <code>{state['highest_occupied_roll']:02d}</code>"
+        f"{reserved_line}\n\n"
+        "<i>Student roll numbers, reserved rolls နှင့် finance records များကို မပြောင်းလဲပါ။</i>\n"
+        "<b>Confirm this update?</b>",
+        reply_markup=kb,
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def relist_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /relist preview confirmation and cancellation callbacks."""
+    query = update.callback_query
+    user = update.effective_user
+    if query is None or user is None:
+        return
+
+    parts = (query.data or "").split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    token = parts[2] if len(parts) > 2 else ""
+
+    shared_db = get_db()
+    if shared_db is None:
+        try:
+            await query.answer("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။", show_alert=True)
+        except TelegramError:
+            pass
+        return
+
+    preview = await shared_db.roll_operation_previews.find_one({"_id": token, "mode": "relist"}) if token else None
+    if preview is None:
+        try:
+            await query.answer()
+        except TelegramError:
+            pass
+        await query.edit_message_text("❌ Preview session ကို ရှာမတွေ့ပါ။ /relist ကို ပြန်စတင်ပါ။")
+        return
+
+    if int(preview.get("actor_id") or 0) != int(user.id):
+        try:
+            await query.answer("⛔ ဤ Confirmation button ကို မူလတင်သူ Admin/EC သာ နှိပ်နိုင်ပါသည်။", show_alert=True)
+        except TelegramError:
+            pass
+        return
+
+    major = normalize_major(preview.get("major"))
+    if not major or not await is_major_authorized(user.id, major):
+        try:
+            await query.answer("⛔ ဒီ Major အတွက် ခွင့်ပြုချက်မရှိပါ။", show_alert=True)
+        except TelegramError:
+            pass
+        return
+
+    major_db = get_db(major=major)
+    if major_db is None:
+        try:
+            await query.answer("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။", show_alert=True)
+        except TelegramError:
+            pass
+        return
+
+    try:
+        await query.answer()
+    except TelegramError:
+        pass
+
+    if action == "c":
+        await major_db.roll_operation_previews.update_one(
+            {"_id": token, "actor_id": user.id, "status": "pending"},
+            {"$set": {"status": "cancelled"}},
+        )
+        await query.edit_message_text("🚫 <code>/relist</code> ကို ပယ်ဖျက်လိုက်ပါပြီ။", parse_mode=ParseMode.HTML)
+        return
+
+    if action != "ok":
+        return
+
+    status = preview.get("status")
+    if status == "applied":
+        old_val = preview.get("old_total")
+        new_val = preview.get("new_total")
+        await query.edit_message_text(
+            f"ℹ️ <b>[{html.escape(major.upper())}]</b> <code>/relist</code> ပြောင်းလဲမှု "
+            f"(<code>{html.escape(str(old_val if old_val is not None else 'Unset'))} → {new_val}</code>) "
+            "ကို အတည်ပြုပြီးသား ဖြစ်ပါသည်။",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    if status == "cancelled":
+        await query.edit_message_text("🚫 ဤ <code>/relist</code> Preview ကို ပယ်ဖျက်ပြီးဖြစ်ပါသည်။", parse_mode=ParseMode.HTML)
+        return
+    if status != "pending":
+        await query.edit_message_text("⚠️ ဤ Preview သက်တမ်းကုန်သွားပါပြီ။ <code>/relist</code> ကို ပြန်ခေါ်ပါ။", parse_mode=ParseMode.HTML)
+        return
+
+    exp = preview.get("expires_at")
+    if isinstance(exp, datetime):
+        exp_utc = exp.replace(tzinfo=timezone.utc) if exp.tzinfo is None else exp.astimezone(timezone.utc)
+        if datetime.now(timezone.utc) > exp_utc:
+            await major_db.roll_operation_previews.update_one({"_id": token}, {"$set": {"status": "stale"}})
+            await query.edit_message_text("⌛ Preview သက်တမ်းကုန်သွားပါပြီ။ <code>/relist</code> ကို ပြန်ခေါ်ပါ။", parse_mode=ParseMode.HTML)
+            return
+
+    live_state = await _collect_relist_state(major_db, major)
+    new_total = int(preview["new_total"])
+    old_total = preview.get("old_total")
+
+    if (
+        live_state["semester"] != preview.get("semester")
+        or live_state["academic_year"] != preview.get("academic_year")
+        or live_state["old_total"] != old_total
+    ):
+        await major_db.roll_operation_previews.update_one({"_id": token}, {"$set": {"status": "stale"}})
+        await query.edit_message_text(
+            "⚠️ Preview ထုတ်ပြီးနောက် Semester သို့မဟုတ် Expected Count ပြောင်းလဲသွားပါသည်။\n"
+            "<code>/relist</code> ကို ပြန်ခေါ်ပြီး အသစ်စစ်ဆေးပါ။",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if new_total < live_state["min_allowed_total"]:
+        await major_db.roll_operation_previews.update_one({"_id": token}, {"$set": {"status": "stale"}})
+        await query.edit_message_text(
+            f"🚫 Active Students ({live_state['active_count']}) သို့မဟုတ် Highest Roll "
+            f"({live_state['min_allowed_total']}) ပြောင်းလဲသွားသဖြင့် <b>{new_total}</b> သို့ မသတ်မှတ်နိုင်တော့ပါ။\n"
+            "<code>/relist</code> ကို ပြန်ခေါ်ပါ။",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    claim = await major_db.roll_operation_previews.update_one(
+        {"_id": token, "status": "pending"},
+        {"$set": {"status": "applying"}},
+    )
+    if getattr(claim, "modified_count", 0) != 1:
+        latest = await major_db.roll_operation_previews.find_one({"_id": token})
+        if latest and latest.get("status") == "applied":
+            await query.edit_message_text(
+                f"ℹ️ <b>[{html.escape(major.upper())}]</b> <code>/relist</code> ပြောင်းလဲမှုကို အတည်ပြုပြီးသား ဖြစ်ပါသည်။",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        await query.edit_message_text("⚠️ Preview state ပြောင်းလဲသွားပါသည်။ <code>/relist</code> ကို ပြန်ခေါ်ပါ။", parse_mode=ParseMode.HTML)
+        return
+
+    now = datetime.now(timezone.utc)
+    if old_total is not None:
+        settings_filter = {
+            "major": major,
+            "list_total_students": old_total,
+            "list_total_semester": preview.get("semester"),
+            "list_total_academic_year": preview.get("academic_year"),
+        }
+        upsert_flag = False
+    else:
+        settings_filter = {"major": major}
+        upsert_flag = True
+
+    settings_update = {
+        "$set": {
+            "major": major,
+            "list_total_students": new_total,
+            "list_total_semester": preview.get("semester"),
+            "list_total_academic_year": preview.get("academic_year"),
+            "list_total_set_by": user.id,
+            "list_total_set_at": now,
+        }
+    }
+    res = await major_db.academic_settings.update_one(settings_filter, settings_update, upsert=upsert_flag)
+    if getattr(res, "modified_count", 0) != 1 and getattr(res, "upserted_id", None) is None:
+        # In RollMockCollection/Motor upsert=True when matching existing doc without prior list_total_students sets modified_count=1
+        await major_db.roll_operation_previews.update_one({"_id": token}, {"$set": {"status": "stale"}})
+        await query.edit_message_text(
+            "⚠️ <code>list_total_students</code> ကို အခြားလုပ်ဆောင်ချက်က ပြောင်းလဲသွားသဖြင့် Abort လုပ်လိုက်ပါသည်။ "
+            "<code>/relist</code> ကို ပြန်ခေါ်ပါ။",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    await major_db.roll_operation_previews.update_one(
+        {"_id": token},
+        {"$set": {"status": "applied", "applied_at": now}},
+    )
+
+    delta_str = _format_relist_delta(old_total, new_total)
+    try:
+        await log_audit(
+            major_db,
+            major=major,
+            actor_id=user.id,
+            action="relist_total_students",
+            entity_type="academic_settings",
+            entity_id=major,
+            details={
+                "old_total": old_total,
+                "new_total": new_total,
+                "delta": (new_total - old_total) if old_total is not None else None,
+                "semester": preview.get("semester"),
+                "academic_year": preview.get("academic_year"),
+            },
+            semester=preview.get("semester"),
+        )
+    except Exception:
+        logger.exception("Audit log failed for relist %s", major)
+
+    old_display = str(old_total) if old_total is not None else "Unset"
+    sem_label = str(preview.get("semester")) if preview.get("semester") is not None else "Not Set"
+    await query.edit_message_text(
+        f"✅ <b>[{html.escape(major.upper())}] RELIST UPDATED</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"📚 Semester: <b>{html.escape(sem_label)}</b>\n"
+        f"🎓 Total Students: <b>{html.escape(old_display)} → {new_total}</b> (<code>{html.escape(delta_str)}</code>)\n"
+        f"🔢 Roll Range: <code>01–{new_total:02d}</code>\n\n"
+        "<code>/list</code>, <code>/rollstatus</code> နှင့် <code>/preroll</code> တို့တွင် ချက်ချင်း အသက်ဝင်ပါမည်။",
+        parse_mode=ParseMode.HTML,
+    )
 
 # ================= 🏠 အဆောင်နေ ကျောင်းသားများ (/hostel) =================
 async def hostel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -532,6 +1017,297 @@ async def report_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ================= 🔔 ငွေမသွင်းရသေးသူများကို သတိပေးရန် (/remind) =================
+def _clean_tg_username(value) -> str:
+    clean = str(value or "").strip().lstrip("@")
+    if not clean or clean.lower() in {"none", "null", "unknown"}:
+        return ""
+    return clean
+
+
+def _clean_ec_display_name(value, *, raw_id: int | None = None) -> str:
+    clean = str(value or "").strip()
+    if not clean or clean.lower() in {"none", "null", "unknown", "unassigned"}:
+        return ""
+    if raw_id is not None and clean == str(raw_id):
+        return ""
+    return clean
+
+
+def _normalize_roll_token_int(value) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if 1 <= value <= 999 else None
+    num = extract_roll_number(str(value))
+    return num if 1 <= num <= 999 else None
+
+
+def _role_matches_student_roll(role_doc: dict, student_roll: int, major: str) -> bool:
+    """Return True if an ec_roles document explicitly assigns `student_roll` for `major` fund collection."""
+    doc_major = normalize_major(role_doc.get("major"))
+    if doc_major != major:
+        return False
+    if role_doc.get("active") is False:
+        return False
+    alloc_type = str(
+        role_doc.get("allocation_type")
+        or role_doc.get("category")
+        or role_doc.get("type")
+        or "fund"
+    ).strip().lower()
+    if alloc_type != "fund":
+        return False
+    role_kind = str(role_doc.get("role") or "ec").strip().lower()
+    if role_kind not in {"ec", "fund"}:
+        return False
+
+    raw_rolls = role_doc.get("rolls") if "rolls" in role_doc else role_doc.get("assigned_rolls")
+    if not isinstance(raw_rolls, (list, tuple, set)):
+        return False
+    for entry in raw_rolls:
+        if _normalize_roll_token_int(entry) == student_roll:
+            return True
+    return False
+
+
+def _role_is_valid_major_fund_ec(role_doc: dict, major: str) -> bool:
+    if normalize_major(role_doc.get("major")) != major:
+        return False
+    if role_doc.get("active") is False:
+        return False
+    alloc_type = str(
+        role_doc.get("allocation_type")
+        or role_doc.get("category")
+        or role_doc.get("type")
+        or "fund"
+    ).strip().lower()
+    if alloc_type != "fund":
+        return False
+    role_kind = str(role_doc.get("role") or "ec").strip().lower()
+    return role_kind in {"ec", "fund"}
+
+
+async def _resolve_ec_contact_label(
+    ec_id: int | None,
+    nickname: str,
+    *,
+    role_doc: dict | None,
+    student_by_tg_id: dict[int, dict],
+    ledger_by_ec_id: dict[int, dict],
+    ledger_by_nick: dict[str, dict],
+    bot,
+    ec_profile_cache: dict[int, dict[str, str]],
+) -> tuple[tuple[str, str], str]:
+    """Resolve display name & @username for a matched EC without exposing raw tg_id."""
+    cached = ec_profile_cache.get(ec_id) if ec_id is not None else None
+    if cached is not None:
+        display_name = cached["name"]
+        username = cached["username"]
+    else:
+        local_name = ""
+        local_username = ""
+
+        if role_doc:
+            local_name = _clean_ec_display_name(
+                role_doc.get("name") or role_doc.get("display_name") or role_doc.get("full_name"),
+                raw_id=ec_id,
+            )
+            local_username = _clean_tg_username(role_doc.get("tg_username") or role_doc.get("username"))
+
+        if ec_id is not None and ec_id in student_by_tg_id:
+            ec_stu = student_by_tg_id[ec_id]
+            if not local_name:
+                local_name = _clean_ec_display_name(ec_stu.get("name"), raw_id=ec_id)
+            if not local_username:
+                local_username = _clean_tg_username(ec_stu.get("tg_username") or ec_stu.get("username"))
+
+        if not local_username:
+            ledger = (ledger_by_ec_id.get(ec_id) if ec_id is not None else None) or (
+                ledger_by_nick.get(nickname.lower()) if nickname else None
+            )
+            if ledger:
+                cand_u = _clean_tg_username(ledger.get("username"))
+                if cand_u and (ec_id is None or cand_u != str(ec_id)):
+                    local_username = cand_u
+
+        chat_name = ""
+        chat_username = ""
+        if (not local_username or not local_name) and ec_id is not None and ec_id > 0 and bot is not None:
+            get_chat_fn = getattr(bot, "get_chat", None)
+            if callable(get_chat_fn):
+                try:
+                    chat = await get_chat_fn(ec_id)
+                    if not local_username:
+                        chat_username = _clean_tg_username(getattr(chat, "username", None))
+                    if not local_name:
+                        full = getattr(chat, "full_name", None)
+                        if not full:
+                            parts = [getattr(chat, "first_name", None), getattr(chat, "last_name", None)]
+                            full = " ".join(str(p).strip() for p in parts if p)
+                        chat_name = _clean_ec_display_name(full or getattr(chat, "title", None), raw_id=ec_id)
+                except Exception as exc:
+                    logger.warning("Could not fetch Telegram profile for EC %s during /remind: %s", ec_id, exc)
+
+        username = local_username or chat_username
+        display_name = local_name or chat_name or _clean_ec_display_name(nickname, raw_id=ec_id)
+
+        if ec_id is not None:
+            ec_profile_cache[ec_id] = {"name": display_name, "username": username}
+
+    dedupe_key = ("id", str(ec_id)) if ec_id is not None else ("name", f"{username.lower()}|{display_name.lower()}")
+    if username:
+        safe_uname = html.escape(username)
+        formatted = f"{html.escape(display_name)} (@{safe_uname})" if display_name else f"@{safe_uname}"
+    else:
+        label = html.escape(display_name) if display_name else "EC"
+        formatted = f"<a href='tg://user?id={ec_id}'>{label}</a>" if ec_id is not None and ec_id > 0 else label
+    return dedupe_key, formatted
+
+
+async def resolve_student_fund_ec_labels(
+    student: dict,
+    *,
+    major: str,
+    ec_roles_for_major: list[dict],
+    other_major_ec_ids: set[int],
+    student_by_tg_id: dict[int, dict],
+    ledger_by_ec_id: dict[int, dict],
+    ledger_by_nick: dict[str, dict],
+    bot=None,
+    ec_profile_cache: dict[int, dict[str, str]] | None = None,
+) -> list[str]:
+    """Return formatted HTML EC labels strictly matching this student's roll allocation in `major`."""
+    student_roll = extract_roll_number(student)
+    if student_roll == 9999 or student_roll < 1 or student_roll > 999:
+        return []
+
+    canonical_major = normalize_major(major)
+    if not canonical_major:
+        return []
+
+    if ec_profile_cache is None:
+        ec_profile_cache = {}
+
+    role_by_id: dict[int, dict] = {}
+    role_by_nick: dict[str, dict] = {}
+    for row in ec_roles_for_major:
+        if normalize_major(row.get("major")) != canonical_major:
+            continue
+        uid_val = row.get("user_id")
+        if uid_val is not None and not isinstance(uid_val, bool):
+            try:
+                role_by_id.setdefault(int(uid_val), row)
+            except (TypeError, ValueError):
+                pass
+        nick_val = str(row.get("nickname") or "").strip().lower().lstrip("@")
+        if nick_val:
+            role_by_nick.setdefault(nick_val, row)
+
+    matched_candidates: list[tuple[int | None, str, dict | None]] = []
+
+    # 1. Explicit discrete roll list on active major fund ec_roles docs (if used).
+    for row in ec_roles_for_major:
+        if _role_matches_student_roll(row, student_roll, canonical_major):
+            uid_raw = row.get("user_id")
+            try:
+                ec_uid = int(uid_raw) if uid_raw is not None else None
+            except (TypeError, ValueError):
+                ec_uid = None
+            nick = str(row.get("nickname") or "").strip().lstrip("@")
+            matched_candidates.append((ec_uid, nick, row))
+
+    # 2. Per-student allocation assigned via /assign_ec (`assigned_ec_id` / `assigned_ec`).
+    raw_ec_id = student.get("assigned_ec_id")
+    raw_ec_nick = str(student.get("assigned_ec") or "").strip().lstrip("@")
+    if raw_ec_nick.lower() in {"unassigned", "none", "null"}:
+        raw_ec_nick = ""
+
+    assigned_id: int | None = None
+    if raw_ec_id is not None and not isinstance(raw_ec_id, bool):
+        try:
+            assigned_id = int(raw_ec_id)
+        except (TypeError, ValueError):
+            assigned_id = None
+
+    if assigned_id is not None or raw_ec_nick:
+        matched_role = (
+            role_by_id.get(assigned_id) if assigned_id is not None else None
+        ) or (role_by_nick.get(raw_ec_nick.lower()) if raw_ec_nick else None)
+
+        # Reject if ec_roles explicitly marks this record inactive/non-fund or exclusively another major.
+        is_allowed = True
+        if matched_role is not None:
+            is_allowed = _role_is_valid_major_fund_ec(matched_role, canonical_major)
+            if is_allowed and assigned_id is None and matched_role.get("user_id") is not None:
+                try:
+                    assigned_id = int(matched_role["user_id"])
+                except (TypeError, ValueError):
+                    pass
+        elif assigned_id is not None and assigned_id in other_major_ec_ids:
+            is_allowed = False
+
+        if is_allowed:
+            matched_candidates.append((assigned_id, raw_ec_nick, matched_role))
+
+    labels: list[str] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for ec_uid, nick, rdoc in matched_candidates:
+        dkey, label = await _resolve_ec_contact_label(
+            ec_uid,
+            nick,
+            role_doc=rdoc,
+            student_by_tg_id=student_by_tg_id,
+            ledger_by_ec_id=ledger_by_ec_id,
+            ledger_by_nick=ledger_by_nick,
+            bot=bot,
+            ec_profile_cache=ec_profile_cache,
+        )
+        if dkey in seen_keys:
+            continue
+        seen_keys.add(dkey)
+        labels.append(label)
+
+    return labels
+
+
+def build_fund_reminder_text(
+    *,
+    major: str,
+    student_name: str,
+    fund_name: str,
+    target_amount: int,
+    paid: int,
+    remaining: int,
+    ec_labels: list[str] | None = None,
+) -> str:
+    """Build the HTML FUND REMINDER message, showing only matched roll-assigned EC(s) when present."""
+    ec_list = [label for label in (ec_labels or []) if label]
+    body_lines = [
+        f"🔔 <b>[{html.escape(major.upper())}] FUND REMINDER</b>",
+        "━━━━━━━━━━━━━━━━━━",
+        f"👤 အမည်: <b>{html.escape(str(student_name or 'Unknown'))}</b>",
+        f"🏷️ ရန်ပုံငွေ: <b>{html.escape(str(fund_name))}</b>",
+        "",
+        f"🎯 သတ်မှတ်ထားသော ပမာဏ: {target_amount:,} MMK",
+        f"📥 သွင်းပြီးထားသော ပမာဏ: {paid:,} MMK",
+        f"⚠️ <b>ထပ်မံသွင်းရန် လိုအပ်ငွေ: {remaining:,} MMK</b>",
+    ]
+    if len(ec_list) == 1:
+        body_lines.append(f"🧑‍💼 တာဝန်ခံ EC: {ec_list[0]}")
+        closing = "ကျေးဇူးပြု၍ သတ်မှတ်ရက်အတွင်း အထက်ပါ EC ထံ အမြန်ဆုံး ပေးသွင်းပေးပါရန် မေတ္တာရပ်ခံအပ်ပါသည်။"
+    elif len(ec_list) >= 2:
+        body_lines.append(f"🧑‍💼 တာဝန်ခံ EC: {', '.join(ec_list)}")
+        closing = "ကျေးဇူးပြု၍ သတ်မှတ်ရက်အတွင်း အထက်ပါ EC များထံ အမြန်ဆုံး ပေးသွင်းပေးပါရန် မေတ္တာရပ်ခံအပ်ပါသည်။"
+    else:
+        closing = "ကျေးဇူးပြု၍ သတ်မှတ်ရက်အတွင်း EC များထံအမြန်ဆုံး ပေးသွင်းပေးပါရန် မေတ္တာရပ်ခံအပ်ပါသည်။"
+
+    body_lines.extend([
+        "━━━━━━━━━━━━━━━━━━",
+        f"<i>{closing}</i>",
+    ])
+    return "\n".join(body_lines)
+
+
 async def remind_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     major = await get_user_major(user_id)
@@ -564,8 +1340,16 @@ async def remind_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not raw_students:
         return await update.message.reply_text(f"⚠️ <b>[{major.upper()}]</b> Database တွင် ကျောင်းသားစာရင်း မရှိသေးပါ။", parse_mode=ParseMode.HTML)
 
+    student_by_tg_id: dict[int, dict] = {}
     unique_students = {}
     for st in raw_students:
+        for id_key in ("tg_id", "user_id"):
+            uid_val = st.get(id_key)
+            if uid_val is not None and not isinstance(uid_val, bool):
+                try:
+                    student_by_tg_id.setdefault(int(uid_val), st)
+                except (TypeError, ValueError):
+                    pass
         r_no = st.get("roll_no")
         if not r_no:
             continue
@@ -575,6 +1359,50 @@ async def remind_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not existing or (not existing_has_id and has_id):
             unique_students[r_no] = st
 
+    # Load EC role & ledger metadata once per /remind invocation (strictly major-scoped).
+    canonical_major = normalize_major(major) or major
+    shared_db = get_db()
+    roles_db = shared_db if shared_db is not None else db
+    ec_roles_col = getattr(roles_db, "ec_roles", None)
+    all_roles = await ec_roles_col.find({}).to_list(length=None) if ec_roles_col is not None else []
+    ec_roles_for_major = [
+        row for row in all_roles
+        if normalize_major(row.get("major")) == canonical_major
+    ]
+    major_ec_ids: set[int] = set()
+    for row in ec_roles_for_major:
+        if row.get("user_id") is not None and not isinstance(row.get("user_id"), bool):
+            try:
+                major_ec_ids.add(int(row["user_id"]))
+            except (TypeError, ValueError):
+                pass
+    other_major_ec_ids: set[int] = set()
+    for row in all_roles:
+        rm = normalize_major(row.get("major"))
+        if rm and rm != canonical_major and row.get("user_id") is not None and not isinstance(row.get("user_id"), bool):
+            try:
+                uid_int = int(row["user_id"])
+                if uid_int not in major_ec_ids:
+                    other_major_ec_ids.add(uid_int)
+            except (TypeError, ValueError):
+                pass
+
+    ledger_by_ec_id: dict[int, dict] = {}
+    ledger_by_nick: dict[str, dict] = {}
+    ledgers_col = getattr(db, "ec_ledgers", None)
+    if ledgers_col is not None:
+        for ldoc in await ledgers_col.find(m_filter).to_list(length=None):
+            l_uid = ldoc.get("ec_id") or ldoc.get("user_id")
+            if l_uid is not None and not isinstance(l_uid, bool):
+                try:
+                    ledger_by_ec_id.setdefault(int(l_uid), ldoc)
+                except (TypeError, ValueError):
+                    pass
+            l_uname = _clean_tg_username(ldoc.get("username"))
+            if l_uname:
+                ledger_by_nick.setdefault(l_uname.lower(), ldoc)
+
+    ec_profile_cache: dict[int, dict[str, str]] = {}
     students = list(unique_students.values())
     await update.message.reply_text(f"⏳ <b>[{major.upper()}] {html.escape(str(fund_name))}</b> အတွက် သတိပေးစာ စတင်ပို့ဆောင်နေပါသည်...", parse_mode=ParseMode.HTML)
 
@@ -598,14 +1426,25 @@ async def remind_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 failed_students.append(display_fail)
                 continue
 
-            remind_text = (
-                f"🔔 <b>[{major.upper()}] FUND REMINDER</b>\n━━━━━━━━━━━━━━━━━━\n"
-                f"👤 အမည်: <b>{html.escape(str(student.get('name') or 'Unknown'))}</b>\n"
-                f"🏷️ ရန်ပုံငွေ: <b>{html.escape(str(fund_name))}</b>\n\n"
-                f"🎯 သတ်မှတ်ထားသော ပမာဏ: {target_amount:,} MMK\n"
-                f"📥 သွင်းပြီးထားသော ပမာဏ: {paid:,} MMK\n"
-                f"⚠️ <b>ထပ်မံသွင်းရန် လိုအပ်ငွေ: {remaining:,} MMK</b>\n━━━━━━━━━━━━━━━━━━\n"
-                f"<i>ကျေးဇူးပြု၍ သတ်မှတ်ရက်အတွင်း EC များထံအမြန်ဆုံး ပေးသွင်းပေးပါရန် မေတ္တာရပ်ခံအပ်ပါသည်။</i>"
+            ec_labels = await resolve_student_fund_ec_labels(
+                student,
+                major=canonical_major,
+                ec_roles_for_major=ec_roles_for_major,
+                other_major_ec_ids=other_major_ec_ids,
+                student_by_tg_id=student_by_tg_id,
+                ledger_by_ec_id=ledger_by_ec_id,
+                ledger_by_nick=ledger_by_nick,
+                bot=context.bot,
+                ec_profile_cache=ec_profile_cache,
+            )
+            remind_text = build_fund_reminder_text(
+                major=major,
+                student_name=str(student.get("name") or "Unknown"),
+                fund_name=str(fund_name),
+                target_amount=target_amount,
+                paid=paid,
+                remaining=remaining,
+                ec_labels=ec_labels,
             )
 
             delivered = False

@@ -312,6 +312,7 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             body = (
                 "<b>Student Records &amp; Roll Management</b>\n"
                 "• <code>/list</code> — စာရင်းသွင်းပြီး/မပြီး roll number အခြေအနေ ကြည့်ရန်\n"
+                "• <code>/relist &lt;new_total&gt;</code> — စုစုပေါင်းကျောင်းသားဦးရေ (<code>/list</code> count) ကို Preview စစ်ပြီး ပြင်ဆင်ရန်\n"
                 "• <code>/hostel</code> — အဆောင်နေကျောင်းသားစာရင်း ကြည့်ရန်\n"
                 "• <code>/setphone &lt;RollNo&gt; &lt;Phone&gt;</code> — ကျောင်းသားဖုန်း ပြင်ရန်\n"
                 "• <code>/settg &lt;RollNo&gt; &lt;Username&gt;</code> — Telegram username ချိတ်ရန်\n"
@@ -326,6 +327,7 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "• <code>/allocate &lt;username_or_id&gt; &lt;amount&gt;</code> — Finance collection allocation ချိန်ညှိရန်\n"
                 "• <code>/ecstat</code> — EC finance dashboard/list ကြည့်ရန်\n"
                 "• <code>/me</code> — မိမိ EC dashboard ကြည့်ရန်"
+                "\n• <code>/fundme</code> — ကိုယ့်တာဝန်ကျ ကျောင်းသားများ၏ Paid/Partial/Unpaid roll စာရင်း ကြည့်ရန်"
             )
             return await _show_page(query, "👥 EC OPS // STUDENT TOOLS", body, back_to="menu_ec", back_label="⬅️ EC Center")
 
@@ -350,9 +352,9 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "• <code>/export_finance</code> — ဝင်ငွေနဲ့ သုံးငွေစာရင်းကို CSV ဖိုင်ထုတ်ရန်။\n"
                 "• <code>/semhistory</code> — အရင် semester တွေရဲ့ ငွေစာရင်းမှတ်တမ်းကို ကြည့်ရန်။\n\n"
                 "<b>Opt-in Collections (Event / စာရင်းကောက်ခံမှု)</b>\n"
-                "• <code>/collect</code> — Opt-in collection အသစ်ဖန်တီးပြီး Channel သို့ ပို့ရန် (Bot DM)\n"
+                "• <code>/collect</code> — Opt-in collection အသစ်ဖန်တီးပြီး Channel (သို့မဟုတ် Channel မရှိပါက Major Group Chat) သို့ ပို့ရန် (Bot DM)\n"
                 "• <code>/collection</code> — Collection စာရင်း၊ quick-pay၊ edit နှင့် close စီမံရန်\n"
-                "• <code>/setchannel &lt;channel_id&gt;</code> — Collection post တင်မည့် Channel ချိတ်ဆက်ရန်\n\n"
+                "• <code>/setchannel &lt;channel_id&gt;</code> — Collection post တင်မည့် Channel ချိတ်ဆက်ရန် (မသတ်မှတ်ပါက Major Group Chat သို့ ပို့ပါမည်)\n\n"
                 "<b>အန္တရာယ်ရှိသော Fund အပြီးဖျက်ခြင်း — /nuke</b>\n"
                 "• <code>/nuke</code> — /funds ထဲက Active, Archived, Completed, Cancelled Fund များကို ရွေးပြီး အပြီးဖျက်ရန်။\n"
                 "  ၁။ ဖျက်မယ့် Fund ကို ရွေးပြီး Fund ID, status နဲ့ ထိခိုက်မယ့် student data ကို စစ်ပါ။\n"
@@ -394,6 +396,7 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "<b>Active Major / Semester</b>\n"
             "• <code>/setmajor &lt;major&gt;</code> — မိမိ၏ Admin/Finance workspace ရွေးရန်\n"
             "• <code>/setsemester &lt;major&gt; &lt;1-12&gt; [academic_year]</code> — Major semester setting ကြည့်/ပြင်ရန်\n"
+            "• <code>/relist &lt;major&gt; &lt;new_total&gt;</code> — Major ၏ စုစုပေါင်းကျောင်းသားဦးရေ ကြည့်/ပြင်ရန်\n"
             "• <code>/endsemester &lt;semester_name&gt; &lt;starting_balance&gt; &lt;ec_name&gt;</code> — Active Major ၏ semester funds ကို non-destructive ပိတ်သိမ်းရန်\n\n"
             "<b>Group Routing</b>\n"
             "• <code>/setgroupmajor &lt;major&gt; [group_id]</code> — Group ကို Major tag ချိတ်ရန်\n"

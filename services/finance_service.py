@@ -53,6 +53,39 @@ def get_paid_amount_for_fund(student: dict, fund_id: str) -> int:
     return 0
 
 
+def compute_payment_delta(current_paid, requested_amount, target_amount=None) -> int:
+    """Return how much may actually be added for one student/fund payment.
+
+    - ``target_amount > 0``: cap at the remaining balance so a partial payer
+      is topped up to exactly the target and a fully-paid student gets 0.
+    - ``target_amount <= 0`` (explicitly no fixed target): add the full
+      requested amount; never cap to 0.
+    - ``target_amount is None`` (legacy caller that does not know the fund
+      target): preserve the old one-time-payment rule — any existing payment
+      blocks a second one.
+    """
+    try:
+        current = int(current_paid or 0)
+    except (TypeError, ValueError):
+        current = 0
+    try:
+        requested = int(requested_amount or 0)
+    except (TypeError, ValueError):
+        requested = 0
+    if requested <= 0:
+        return 0
+    if target_amount is None:
+        return 0 if current > 0 else requested
+    try:
+        target = int(target_amount or 0)
+    except (TypeError, ValueError):
+        target = 0
+    if target <= 0:
+        return requested
+    remaining = max(target - current, 0)
+    return min(requested, remaining)
+
+
 def payment_entry_fingerprint(entry: dict) -> str:
     """Return a stable fingerprint for a payment-history entry, including legacy entries without IDs."""
     payload = json.dumps(entry, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
@@ -451,6 +484,7 @@ async def record_student_payment(
     responsible_ec_id: int | str | None = None,
     responsible_ec_name: str | None = None,
     fund_semester: str | int | None = None,
+    target_amount: int | None = None,
 ) -> tuple[bool, str, dict | None]:
     m = normalize_major(major) or DEFAULT_MAJOR
     fund_id = str(fund_id or "").strip().casefold()
@@ -472,30 +506,55 @@ async def record_student_payment(
     student_db = get_db(major=student_major)
     if student_db is None:
         return False, "❌ Database connection is not available.", None
-    current_fund_data = student.get("paid_funds", {}).get(fund_id, 0)
-    current_paid = 0
+    stored_paid_funds = student.get("paid_funds") if isinstance(student.get("paid_funds"), dict) else {}
+    stored_paid_key = next(
+        (str(key) for key in stored_paid_funds if str(key).casefold() == fund_id),
+        fund_id,
+    )
+    current_fund_data = stored_paid_funds.get(stored_paid_key, 0)
+    current_paid = extract_paid_amount(current_fund_data)
     collector_breakdown = {}
 
     if isinstance(current_fund_data, dict):
-        current_paid = current_fund_data.get("amount", 0)
         old_collected_by = current_fund_data.get("collected_by", "ec")
         if isinstance(old_collected_by, str):
-            collector_breakdown[old_collected_by] = current_paid
+            if current_paid > 0:
+                collector_breakdown[old_collected_by] = current_paid
         elif isinstance(old_collected_by, dict):
-            collector_breakdown = old_collected_by.copy()
+            collector_breakdown = {
+                str(nick): int(share or 0)
+                for nick, share in old_collected_by.items()
+                if int(share or 0) > 0
+            }
     elif isinstance(current_fund_data, (int, float)):
-        current_paid = int(current_fund_data)
         if current_paid > 0:
-            collector_breakdown[student.get("assigned_ec", "ec")] = current_paid
+            collector_breakdown[student.get("assigned_ec") or "ec"] = current_paid
 
-    # A fund payment is a one-time collection per student/fund in this workflow.
-    # Reject known duplicates, then enforce the same rule atomically in MongoDB
-    # so two ECs confirming at the same time cannot write duplicate payments.
-    if current_paid > 0:
+    # Top-up rule: with a known target, a partial payer may add only the
+    # remaining balance and a fully-paid student is skipped. The amount is
+    # recomputed here from the freshly-read student record (not a preview
+    # snapshot), and the CAS filter below pins the exact paid amount read,
+    # so a concurrent payment cannot be overcharged.
+    try:
+        requested_amount = int(amount or 0)
+    except (TypeError, ValueError):
+        requested_amount = 0
+    delta = compute_payment_delta(current_paid, requested_amount, target_amount)
+    if delta <= 0:
+        try:
+            target_int = int(target_amount or 0)
+        except (TypeError, ValueError):
+            target_int = 0
+        if target_int > 0 and current_paid >= target_int:
+            return False, (
+                f"⚠️ Roll <code>{get_short_roll(student)}</code>: "
+                f"အရင်က {current_paid:,} MMK အပြည့်ပေးပြီးသား"
+            ), None
         return False, f"⚠️ Roll <code>{get_short_roll(student)}</code> သည် ဒီ Fund ကို ပေးပြီးသားဖြစ်သည်။", None
-    new_paid = amount
+    amount = delta
+    new_paid = current_paid + delta
     admin_nick = await resolve_ec_nick_by_id_in_major(admin_id, student_major)
-    collector_breakdown[admin_nick] = collector_breakdown.get(admin_nick, 0) + amount
+    collector_breakdown[admin_nick] = collector_breakdown.get(admin_nick, 0) + delta
 
     admin_info = f"{admin_name} ({admin_id})"
     mm_tz = timezone(timedelta(hours=6, minutes=30))
@@ -503,19 +562,25 @@ async def record_student_payment(
     current_date = current_dt.strftime("%d-%b-%Y %I:%M %p")
     transaction_id = uuid.uuid4().hex
 
-    paid_path = f"paid_funds.{fund_id}"
+    paid_path = f"paid_funds.{stored_paid_key}"
+    # Compare-and-set on the exact paid amount just read (dict, legacy
+    # numeric, or absent). If another EC's payment lands first, this update
+    # matches nothing instead of overcharging past the target.
+    if stored_paid_key in stored_paid_funds:
+        paid_snapshot_filter = {"$or": [
+            {f"{paid_path}.amount": current_paid},
+            {paid_path: current_paid},
+        ]}
+    else:
+        paid_snapshot_filter = {paid_path: {"$exists": False}}
     update_result = await student_db.student_info.update_one(
         {"$and": [
             {"_id": student["_id"]},
-            {"$or": [
-                {paid_path: {"$exists": False}},
-                {paid_path: 0},
-                {f"{paid_path}.amount": 0},
-            ]},
+            paid_snapshot_filter,
         ]},
         {
             "$set": {
-                f"paid_funds.{fund_id}": {
+                paid_path: {
                     "amount": new_paid,
                     "collected_by": collector_breakdown,
                     "last_date": current_date
@@ -577,10 +642,13 @@ async def record_student_payment(
 
     return True, "Success", {
         "internal_id": student.get("internal_id"),
+        "tg_id": student.get("tg_id") or student.get("user_id"),
         "name": student.get("name"),
         "roll_no": student.get("roll_no"),
         "major": student_major.upper(),
         "amount": amount,
+        "requested_amount": requested_amount,
+        "previous_paid": current_paid,
         "new_paid": new_paid,
         "date": current_date
     }
@@ -671,22 +739,30 @@ async def undo_student_payment(
         collected_by = set_value.get("collected_by")
         if isinstance(collected_by, dict):
             updated_cb = collected_by.copy()
+            # Subtract only from the EC who recorded this payment (e.g. a
+            # top-up delta). Never guess another EC's share: an earlier
+            # collector's amount must stay intact.
             if collector_nick in updated_cb:
-                updated_cb[collector_nick] = max(0, updated_cb[collector_nick] - revert_amount)
+                updated_cb[collector_nick] = max(0, int(updated_cb[collector_nick] or 0) - revert_amount)
                 if updated_cb[collector_nick] == 0:
                     del updated_cb[collector_nick]
-            elif updated_cb:
-                first_k = next(iter(updated_cb))
-                updated_cb[first_k] = max(0, updated_cb[first_k] - revert_amount)
             set_value["collected_by"] = updated_cb
     else:
         set_value = new_paid
 
+    # Remove exactly the transaction being undone: match by transaction_id
+    # when available so an identical amount/date entry is never removed.
+    last_tx_id = str(last_tx.get("transaction_id") or "")
     for i in range(len(history) - 1, -1, -1):
         item = history[i]
-        if (
-            isinstance(item, dict)
-            and str(item.get("fund_id") or "").casefold() == fund_id
+        if not isinstance(item, dict):
+            continue
+        if last_tx_id:
+            if str(item.get("transaction_id") or "") == last_tx_id:
+                history.pop(i)
+                break
+        elif (
+            str(item.get("fund_id") or "").casefold() == fund_id
             and item.get("amount") == revert_amount
             and item.get("date") == tx_date
         ):
@@ -751,6 +827,7 @@ async def undo_student_payment(
         )
 
     return True, "Success", {
+        "tg_id": student.get("tg_id") or student.get("user_id"),
         "name": student.get("name"),
         "roll_no": student.get("roll_no"),
         "major": student_major.upper(),

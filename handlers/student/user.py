@@ -1,11 +1,14 @@
 # handlers/student/user.py
 
+import asyncio
 import html
 import logging
 import uuid
+import weakref
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes, ConversationHandler
 from telegram.constants import ParseMode
+from telegram.error import TelegramError
 
 from database.db import get_db, is_major_database_enabled
 from utils.helpers import schedule_delete
@@ -13,15 +16,18 @@ from services.major_service import (
     resolve_user_major_candidates_from_groups,
     extract_major_from_roll,
     find_student_record_by_user_id,
+    normalize_major,
 )
 from services.roll_number_service import (
     RollNumberError,
     SemesterNotConfiguredError,
     normalize_roll_input,
+    normalize_semester_input,
     get_current_semester,
     get_mm_now_str,
     parse_roll_number,
 )
+from services.avatar_service import schedule_avatar_refreshes
 from services.registration_service import normalize_student_name, normalize_phone_number
 from handlers.student.student_data import build_student_message, get_active_funds_for_major
 
@@ -51,7 +57,31 @@ _REGISTER_DATA_KEYS = {
     "register_hostel",
     "register_existing_roll",
     "register_existing_major",
+    "register_submitting",
 }
+
+_LOOP_REGISTER_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_register_lock(key: str) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    bucket = _LOOP_REGISTER_LOCKS.setdefault(loop, {})
+    lock = bucket.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        bucket[key] = lock
+    return lock
+
+
+async def _safe_answer(query) -> None:
+    if query is None:
+        return
+    try:
+        await query.answer()
+    except TelegramError:
+        pass
 
 _MAJOR_LABELS = {
     "ceit": "CEIT",
@@ -102,10 +132,10 @@ def _record_semester(student: dict) -> int | None:
     semester marker and are treated as current for backward compatibility.
     """
     raw_semester = student.get("current_semester")
-    if raw_semester is not None:
+    if raw_semester is not None and str(raw_semester).strip() != "":
         try:
-            return int(raw_semester)
-        except (TypeError, ValueError):
+            return normalize_semester_input(raw_semester)[0]
+        except (RollNumberError, TypeError, ValueError):
             pass
 
     for field in ("roll_no", "roll_number_str", "legacy_roll_no"):
@@ -122,17 +152,46 @@ def _record_semester(student: dict) -> int | None:
 
 
 async def _find_roll_in_semester(db, major: str, roll_int: int, roll_str: str, semester: int):
-    """Find a duplicate roll only within the active semester, not roll history."""
+    """Find an active duplicate roll only within the active semester, excluding transferred records."""
     candidates = await db.student_info.find(
         _major_roll_filter(major, roll_int, roll_str)
     ).to_list(length=None)
     for candidate in candidates:
+        if candidate.get("status") == "transferred":
+            continue
+        candidate_major = normalize_major(candidate.get("major"))
+        if not candidate_major:
+            candidate_major = (
+                extract_major_from_roll(str(candidate.get("roll_no") or candidate.get("legacy_roll_no") or ""))
+                or "ceit"
+            )
+        if candidate_major != major:
+            continue
         candidate_semester = _record_semester(candidate)
         # A known different semester is a separate roll namespace. Unknown
         # numeric-only legacy records remain in scope until they are migrated.
         if candidate_semester is None or candidate_semester == int(semester):
             return candidate
     return None
+
+
+async def _find_reserved_roll(db, major: str, semester: int, roll_int: int):
+    """Return an active reserved_rolls document blocking `roll_int` in `(major, semester)` if any."""
+    reserved_col = getattr(db, "reserved_rolls", None)
+    if reserved_col is None:
+        return None
+    query: dict = {
+        "major": major,
+        "semester": int(semester),
+        "roll_number": int(roll_int),
+        "status": "active",
+    }
+    settings_col = getattr(db, "academic_settings", None)
+    if settings_col is not None:
+        settings = await settings_col.find_one({"major": major})
+        if settings and settings.get("academic_year"):
+            query["academic_year"] = str(settings["academic_year"]).strip()
+    return await reserved_col.find_one(query)
 
 
 async def _send_step(update: Update, text: str, **kwargs):
@@ -148,7 +207,11 @@ async def _ask_name_for_major(update: Update, context: ContextTypes.DEFAULT_TYPE
     roll_str = context.user_data.get("register_roll_str")
     if roll_int is None or not roll_str:
         _clear_register_data(context)
-        await _send_step(update, "⚠️ Registration session မရှိတော့ပါ။ `/register` ဖြင့် ပြန်စပါ။")
+        await _send_step(
+            update,
+            "⚠️ Registration session မရှိတော့ပါ။ <code>/register</code> ဖြင့် ပြန်စပါ။",
+            parse_mode=ParseMode.HTML,
+        )
         return ConversationHandler.END
 
     try:
@@ -184,6 +247,25 @@ async def _ask_name_for_major(update: Update, context: ContextTypes.DEFAULT_TYPE
             f"❌ <b>{_MAJOR_LABELS.get(major, major.upper())}</b> Major တွင် Roll Number "
             f"<code>{html.escape(roll_str)}</code> ကို စာရင်းသွင်းပြီးသား ဖြစ်နေပါသည်။\n"
             "Roll Number မှန်မမှန် သက်ဆိုင်ရာ EC ထံ စစ်ဆေးပေးပါ။",
+            parse_mode=ParseMode.HTML,
+        )
+        return ConversationHandler.END
+
+    try:
+        reserved_roll = await _find_reserved_roll(db, major, semester, roll_int)
+    except Exception:
+        logger.exception("Could not check reserved_rolls for Major=%s roll=%s", major, roll_str)
+        _clear_register_data(context)
+        await _send_step(update, "❌ ခုံနံပါတ်ကို စစ်ဆေးရာတွင် Database error ဖြစ်နေပါသည်။ ခဏနောက်မှ ပြန်ကြိုးစားပါ။")
+        return ConversationHandler.END
+
+    if reserved_roll:
+        _clear_register_data(context)
+        await _send_step(
+            update,
+            f"🔒 <b>{_MAJOR_LABELS.get(major, major.upper())}</b> Major (Semester {semester}) တွင် Roll Number "
+            f"<code>{html.escape(roll_str)}</code> ကို Reserved Gap အဖြစ် သတ်မှတ်ထားပါသည်။\n"
+            "သက်ဆိုင်ရာ EC ထံ ဆက်သွယ်စစ်ဆေးပါ။",
             parse_mode=ParseMode.HTML,
         )
         return ConversationHandler.END
@@ -244,6 +326,13 @@ async def user_register_start(update: Update, context: ContextTypes.DEFAULT_TYPE
         return ConversationHandler.END
 
     if existing_student:
+        if existing_student.get("status") == "transferred":
+            await update.message.reply_text(
+                "⛔ <b>သင့် Student Record ကို Transferred/Dropout အဖြစ် သတ်မှတ်ထားပါသည်။</b>\n"
+                "ပြန်လည်စာရင်းသွင်းလိုပါက သက်ဆိုင်ရာ Major EC ထံ ဆက်သွယ်ပေးပါ။",
+                parse_mode=ParseMode.HTML,
+            )
+            return ConversationHandler.END
         context.user_data["register_mode"] = "update_phone"
         context.user_data["register_existing_major"] = existing_major
         context.user_data["register_existing_roll"] = str(existing_student.get("roll_no") or "Unknown")
@@ -314,7 +403,7 @@ async def user_register_receive_roll(update: Update, context: ContextTypes.DEFAU
     if not update.message or not update.effective_user:
         return ConversationHandler.END
     raw = (update.message.text or "").strip()
-    if not raw.isdigit():
+    if not raw.isascii() or not raw.isdigit():
         await update.message.reply_text(
             "⚠️ ခုံနံပါတ်ကို ဂဏန်းသီးသန့်သာ ထည့်ပါ။ ဥပမာ <code>43</code>။",
             parse_mode=ParseMode.HTML,
@@ -322,7 +411,7 @@ async def user_register_receive_roll(update: Update, context: ContextTypes.DEFAU
         return REGISTER_ROLL
     try:
         roll_int, roll_str = normalize_roll_input(raw)
-    except RollNumberError as exc:
+    except (RollNumberError, ValueError) as exc:
         await update.message.reply_text(f"⚠️ {html.escape(str(exc))}", parse_mode=ParseMode.HTML)
         return REGISTER_ROLL
 
@@ -376,12 +465,17 @@ async def user_register_receive_roll(update: Update, context: ContextTypes.DEFAU
 
 async def user_register_major_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    if not query or not update.effective_user:
+        return ConversationHandler.END
+    await _safe_answer(query)
     major = (query.data or "").partition(":")[2].strip().lower()
     allowed = context.user_data.get("register_major_options", [])
     if major not in allowed:
         _clear_register_data(context)
-        await query.edit_message_text("⚠️ Major ရွေးချယ်မှု သက်တမ်းကုန်သွားပါပြီ။ `/register` ဖြင့် ပြန်စပါ။")
+        await query.edit_message_text(
+            "⚠️ Major ရွေးချယ်မှု သက်တမ်းကုန်သွားပါပြီ။ <code>/register</code> ဖြင့် ပြန်စပါ။",
+            parse_mode=ParseMode.HTML,
+        )
         return ConversationHandler.END
     return await _ask_name_for_major(update, context, major)
 
@@ -407,14 +501,28 @@ async def user_register_receive_name(update: Update, context: ContextTypes.DEFAU
 
 async def user_register_existing_phone_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    if not query or not update.effective_user:
+        return ConversationHandler.END
+    await _safe_answer(query)
     if context.user_data.get("register_mode") != "update_phone":
-        await query.edit_message_text("⚠️ Session သက်တမ်းကုန်သွားပါပြီ။ `/register` ဖြင့် ပြန်စပါ။")
+        await query.edit_message_text(
+            "⚠️ Session သက်တမ်းကုန်သွားပါပြီ။ <code>/register</code> ဖြင့် ပြန်စပါ။",
+            parse_mode=ParseMode.HTML,
+        )
         _clear_register_data(context)
         return ConversationHandler.END
-    student, _major = await find_student_record_by_user_id(update.effective_user.id)
-    if not student:
-        await query.edit_message_text("⚠️ Student Record ကို မတွေ့တော့ပါ။ `/register` ဖြင့် ပြန်စပါ။")
+    try:
+        student, _major = await find_student_record_by_user_id(update.effective_user.id)
+    except Exception:
+        logger.exception("Could not verify existing student record for phone update user=%s", update.effective_user.id)
+        await query.edit_message_text("❌ Database error ဖြစ်နေပါသည်။ ခဏနောက်မှ ပြန်ကြိုးစားပါ။")
+        _clear_register_data(context)
+        return ConversationHandler.END
+    if not student or student.get("status") == "transferred":
+        await query.edit_message_text(
+            "⚠️ Student Record ကို မတွေ့တော့ပါ။ <code>/register</code> ဖြင့် ပြန်စပါ။",
+            parse_mode=ParseMode.HTML,
+        )
         _clear_register_data(context)
         return ConversationHandler.END
     await query.edit_message_text(
@@ -467,10 +575,15 @@ async def user_register_receive_phone(update: Update, context: ContextTypes.DEFA
 
 async def user_register_hostel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    if not query:
+        return ConversationHandler.END
+    await _safe_answer(query)
     value = (query.data or "").partition(":")[2]
     if value not in {"yes", "no"}:
-        await query.edit_message_text("⚠️ အဆောင်ရွေးချယ်မှု မမှန်ပါ။ `/register` ဖြင့် ပြန်စပါ။")
+        await query.edit_message_text(
+            "⚠️ အဆောင်ရွေးချယ်မှု မမှန်ပါ။ <code>/register</code> ဖြင့် ပြန်စပါ။",
+            parse_mode=ParseMode.HTML,
+        )
         _clear_register_data(context)
         return ConversationHandler.END
 
@@ -482,7 +595,10 @@ async def user_register_hostel_callback(update: Update, context: ContextTypes.DE
     phone = context.user_data.get("register_phone")
     if not all([major, semester, roll_str, name, phone]):
         _clear_register_data(context)
-        await query.edit_message_text("⚠️ Registration session သက်တမ်းကုန်သွားပါပြီ။ `/register` ဖြင့် ပြန်စပါ။")
+        await query.edit_message_text(
+            "⚠️ Registration session သက်တမ်းကုန်သွားပါပြီ။ <code>/register</code> ဖြင့် ပြန်စပါ။",
+            parse_mode=ParseMode.HTML,
+        )
         return ConversationHandler.END
 
     hostel = "အဆောင်နေသည်" if value == "yes" else "အဆောင်မနေပါ"
@@ -508,22 +624,34 @@ async def user_register_hostel_callback(update: Update, context: ContextTypes.DE
 
 async def user_register_confirm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    if not query or not update.effective_user:
+        return ConversationHandler.END
+    await _safe_answer(query)
     tg_id = update.effective_user.id
+
+    if context.user_data.get("register_submitting"):
+        return ConversationHandler.END
 
     if query.data == "register_update_phone_confirm":
         if context.user_data.get("register_mode") != "update_phone":
             _clear_register_data(context)
-            await query.edit_message_text("⚠️ Session သက်တမ်းကုန်သွားပါပြီ။ `/register` ဖြင့် ပြန်စပါ။")
+            await query.edit_message_text(
+                "⚠️ Session သက်တမ်းကုန်သွားပါပြီ။ <code>/register</code> ဖြင့် ပြန်စပါ။",
+                parse_mode=ParseMode.HTML,
+            )
             return ConversationHandler.END
         phone = context.user_data.get("register_phone")
         if not phone:
-            await query.edit_message_text("⚠️ ဖုန်းနံပါတ်မတွေ့ပါ။ `/register` ဖြင့် ပြန်စပါ။")
+            await query.edit_message_text(
+                "⚠️ ဖုန်းနံပါတ်မတွေ့ပါ။ <code>/register</code> ဖြင့် ပြန်စပါ။",
+                parse_mode=ParseMode.HTML,
+            )
             _clear_register_data(context)
             return ConversationHandler.END
+        context.user_data["register_submitting"] = True
         try:
             student, major = await find_student_record_by_user_id(tg_id)
-            if not student:
+            if not student or student.get("status") == "transferred":
                 await query.edit_message_text("❌ Student Record ကို မတွေ့တော့ပါ။ EC ထံ ဆက်သွယ်ပါ။")
                 _clear_register_data(context)
                 return ConversationHandler.END
@@ -553,7 +681,10 @@ async def user_register_confirm_callback(update: Update, context: ContextTypes.D
 
     if query.data != "register_confirm" or context.user_data.get("register_mode") != "new":
         _clear_register_data(context)
-        await query.edit_message_text("⚠️ Registration session မရှိတော့ပါ။ `/register` ဖြင့် ပြန်စပါ။")
+        await query.edit_message_text(
+            "⚠️ Registration session မရှိတော့ပါ။ <code>/register</code> ဖြင့် ပြန်စပါ။",
+            parse_mode=ParseMode.HTML,
+        )
         return ConversationHandler.END
 
     major = context.user_data.get("register_major")
@@ -566,59 +697,90 @@ async def user_register_confirm_callback(update: Update, context: ContextTypes.D
     required_values = (major, semester, roll_int, roll_str, name, phone, hostel)
     if any(value is None or value == "" for value in required_values):
         _clear_register_data(context)
-        await query.edit_message_text("⚠️ Registration အချက်အလက် မပြည့်စုံပါ။ `/register` ဖြင့် ပြန်စပါ။")
+        await query.edit_message_text(
+            "⚠️ Registration အချက်အလက် မပြည့်စုံပါ။ <code>/register</code> ဖြင့် ပြန်စပါ။",
+            parse_mode=ParseMode.HTML,
+        )
         return ConversationHandler.END
 
+    context.user_data["register_submitting"] = True
+    internal_id = f"stu_{uuid.uuid4().hex[:12]}"
+    tg_username = update.effective_user.username
+    new_student_doc = {
+        "internal_id": internal_id,
+        "name": name,
+        "major": major,
+        "current_semester": semester,
+        "roll_number": roll_int,
+        "roll_number_str": roll_str,
+        "roll_no": roll_str,
+        "roll_history": [],
+        "tg_id": tg_id,
+        "tg_username": tg_username,
+        "hostel": bool(hostel),
+        "phone": phone,
+        "paid_funds": {},
+        "created_at": get_mm_now_str(),
+    }
+
+    user_lock = _get_register_lock(f"user:{tg_id}")
+    roll_lock = _get_register_lock(f"roll:{major}:{semester}:{roll_int}")
+    inserted = False
+    db = None
     try:
-        # Recheck Telegram identity and roll immediately before saving to avoid stale-session duplicates.
-        existing_student, _existing_major = await find_student_record_by_user_id(tg_id)
-        if existing_student:
-            _clear_register_data(context)
-            await query.edit_message_text(
-                "⚠️ သင့်အကောင့်ကို အခြား session မှာ စာရင်းသွင်းပြီးသွားပါပြီ။ /myprofile ကို စစ်ဆေးပါ။",
-                parse_mode=ParseMode.HTML,
-            )
-            return ConversationHandler.END
+        async with user_lock:
+            async with roll_lock:
+                # Recheck Telegram identity, active roll, and reserved rolls immediately before saving.
+                existing_student, _existing_major = await find_student_record_by_user_id(tg_id)
+                if existing_student:
+                    _clear_register_data(context)
+                    await query.edit_message_text(
+                        "⚠️ သင့်အကောင့်ကို အခြား session မှာ စာရင်းသွင်းပြီးသွားပါပြီ။ /myprofile ကို စစ်ဆေးပါ။",
+                        parse_mode=ParseMode.HTML,
+                    )
+                    return ConversationHandler.END
 
-        db = get_db(major=major)
-        if db is None:
-            _clear_register_data(context)
-            await query.edit_message_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
-            return ConversationHandler.END
+                db = get_db(major=major)
+                if db is None:
+                    _clear_register_data(context)
+                    await query.edit_message_text("❌ Database ချိတ်ဆက်မှု မအောင်မြင်ပါ။")
+                    return ConversationHandler.END
 
-        duplicate = await _find_roll_in_semester(db, major, roll_int, roll_str, semester)
-        if duplicate:
-            _clear_register_data(context)
-            await query.edit_message_text(
-                f"❌ {html.escape(_MAJOR_LABELS.get(major, major.upper()))} Major တွင် Roll Number "
-                f"<code>{html.escape(roll_str)}</code> ကို အခြားသူက စာရင်းသွင်းပြီးပါပြီ။ EC ထံ ဆက်သွယ်ပါ။",
-                parse_mode=ParseMode.HTML,
-            )
-            return ConversationHandler.END
+                reserved_roll = await _find_reserved_roll(db, major, semester, roll_int)
+                if reserved_roll:
+                    _clear_register_data(context)
+                    await query.edit_message_text(
+                        f"🔒 <b>{html.escape(_MAJOR_LABELS.get(major, major.upper()))}</b> Major (Semester {semester}) တွင် "
+                        f"Roll Number <code>{html.escape(roll_str)}</code> ကို Reserved Gap အဖြစ် သတ်မှတ်ထားပါသည်။",
+                        parse_mode=ParseMode.HTML,
+                    )
+                    return ConversationHandler.END
 
-        internal_id = f"stu_{uuid.uuid4().hex[:12]}"
-        tg_username = update.effective_user.username
-        await db.student_info.insert_one({
-            "internal_id": internal_id,
-            "name": name,
-            "major": major,
-            "current_semester": semester,
-            "roll_number": roll_int,
-            "roll_number_str": roll_str,
-            "roll_no": roll_str,
-            "roll_history": [],
-            "tg_id": tg_id,
-            "tg_username": tg_username,
-            "hostel": bool(hostel),
-            "phone": phone,
-            "paid_funds": {},
-            "created_at": get_mm_now_str(),
-        })
+                duplicate = await _find_roll_in_semester(db, major, roll_int, roll_str, semester)
+                if duplicate:
+                    _clear_register_data(context)
+                    await query.edit_message_text(
+                        f"❌ {html.escape(_MAJOR_LABELS.get(major, major.upper()))} Major တွင် Roll Number "
+                        f"<code>{html.escape(roll_str)}</code> ကို အခြားသူက စာရင်းသွင်းပြီးပါပြီ။ EC ထံ ဆက်သွယ်ပါ။",
+                        parse_mode=ParseMode.HTML,
+                    )
+                    return ConversationHandler.END
+
+                insert_res = await db.student_info.insert_one(new_student_doc)
+                if getattr(insert_res, "inserted_id", None) is not None:
+                    new_student_doc["_id"] = insert_res.inserted_id
+                inserted = True
     except Exception:
         logger.exception("Student registration save failed for user=%s", tg_id)
         _clear_register_data(context)
         await query.edit_message_text("❌ စာရင်းသွင်းအချက်အလက် သိမ်းဆည်းမရပါ။ ခဏနောက်မှ ပြန်ကြိုးစားပါ။")
         return ConversationHandler.END
+
+    if inserted and db is not None and new_student_doc.get("_id") is not None:
+        try:
+            schedule_avatar_refreshes(context, db, [new_student_doc])
+        except Exception:
+            logger.warning("Non-fatal avatar sync hook failed after registration for user=%s", tg_id, exc_info=True)
 
     hostel_text = "အဆောင်နေသည်" if hostel else "အဆောင်မနေပါ"
     await query.edit_message_text(
@@ -647,8 +809,14 @@ async def user_register_cancel_cmd(update: Update, context: ContextTypes.DEFAULT
 async def user_register_cancel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if query:
-        await query.answer()
-        await query.edit_message_text("🚫 Registration ကို ပယ်ဖျက်လိုက်ပါပြီ။ အသစ်ပြန်စရန် `/register` ကို ခေါ်ပါ။")
+        await _safe_answer(query)
+        try:
+            await query.edit_message_text(
+                "🚫 Registration ကို ပယ်ဖျက်လိုက်ပါပြီ။ အသစ်ပြန်စရန် <code>/register</code> ကို ခေါ်ပါ။",
+                parse_mode=ParseMode.HTML,
+            )
+        except TelegramError:
+            pass
     _clear_register_data(context)
     return ConversationHandler.END
 
@@ -657,10 +825,14 @@ async def user_register_timeout(update: Update, context: ContextTypes.DEFAULT_TY
     """Clear abandoned registration state after ConversationHandler times out."""
     _clear_register_data(context)
     if update.callback_query:
-        await update.callback_query.answer()
-        await update.callback_query.edit_message_text(
-            "⌛ Registration session သက်တမ်းကုန်သွားပါပြီ။ အသစ်ပြန်စရန် `/register` ကို ခေါ်ပါ။"
-        )
+        await _safe_answer(update.callback_query)
+        try:
+            await update.callback_query.edit_message_text(
+                "⌛ Registration session သက်တမ်းကုန်သွားပါပြီ။ အသစ်ပြန်စရန် <code>/register</code> ကို ခေါ်ပါ။",
+                parse_mode=ParseMode.HTML,
+            )
+        except TelegramError:
+            pass
     elif update.message:
         await update.message.reply_text(
             "⌛ Registration session သက်တမ်းကုန်သွားပါပြီ။ အသစ်ပြန်စရန် /register ကို ခေါ်ပါ။"

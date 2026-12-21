@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from typing import Any
 
 from database.db import (
@@ -24,6 +25,34 @@ from services.roll_number_service import (
 
 logger = logging.getLogger(__name__)
 DEFAULT_MAJOR = "ceit"
+
+_UNCONFIGURED_LOG_INTERVAL_SECONDS = 3600.0
+_LAST_UNCONFIGURED_LOG_STATE: tuple[tuple[str, ...], float] | None = None
+
+
+def _log_unconfigured_majors_throttled(unconfigured_majors: list[str], *, force: bool = False) -> None:
+    """Log unconfigured major groups on startup or at most once per interval/change."""
+    global _LAST_UNCONFIGURED_LOG_STATE
+    if not unconfigured_majors:
+        if _LAST_UNCONFIGURED_LOG_STATE is not None:
+            _LAST_UNCONFIGURED_LOG_STATE = None
+            logger.info("All major groups are now configured for registration.")
+        return
+
+    key = tuple(unconfigured_majors)
+    now = time.monotonic()
+    if (
+        not force
+        and _LAST_UNCONFIGURED_LOG_STATE is not None
+        and _LAST_UNCONFIGURED_LOG_STATE[0] == key
+        and (now - _LAST_UNCONFIGURED_LOG_STATE[1]) < _UNCONFIGURED_LOG_INTERVAL_SECONDS
+    ):
+        return
+    _LAST_UNCONFIGURED_LOG_STATE = (key, now)
+    logger.warning(
+        "Partial major group onboarding active; unconfigured major(s): %s",
+        ", ".join(m.upper() for m in key),
+    )
 
 
 def normalize_major(raw: str | None) -> str | None:
@@ -94,11 +123,14 @@ async def _build_major_group_mapping(shared) -> dict[int, str]:
     """Build the same authoritative group-to-major map used by registration checks."""
     group_to_major: dict[int, str] = {}
     for configured_gid, configured_majors in GROUP_DEFAULT_MAJORS.items():
+        if not configured_gid:
+            continue
         if len(configured_majors) == 1:
-            group_to_major[configured_gid] = next(iter(configured_majors))
+            group_to_major[int(configured_gid)] = next(iter(configured_majors))
 
     # Database routing is an explicit admin override and takes precedence.
-    route_docs = await shared.group_routes.find({}).to_list(length=None)
+    routes_col = getattr(shared, "group_routes", None) if shared is not None else None
+    route_docs = await routes_col.find({}).to_list(length=None) if routes_col is not None else []
     for doc in route_docs:
         gid = doc.get("group_id")
         if gid is None:
@@ -107,8 +139,8 @@ async def _build_major_group_mapping(shared) -> dict[int, str]:
             gid = int(gid)
         except (TypeError, ValueError):
             continue
-        if gid in CLASS_GROUP_IDS:
-            # Shared class groups must never identify an academic Major.
+        if gid == 0 or gid in CLASS_GROUP_IDS:
+            # Shared class groups and zero IDs must never identify an academic Major.
             continue
         primary = normalize_major(doc.get("primary_major"))
         routed = [normalize_major(m) for m in doc.get("majors", []) if normalize_major(m)]
@@ -119,15 +151,27 @@ async def _build_major_group_mapping(shared) -> dict[int, str]:
     return group_to_major
 
 
+def _split_configured_major_groups(group_to_major: dict[int, str]) -> tuple[dict[int, str], list[str]]:
+    """Partition configured non-zero major groups from not-yet-onboarded majors."""
+    configured_groups = {
+        int(gid): major
+        for gid, major in group_to_major.items()
+        if gid is not None and int(gid) != 0 and major in MAJORS
+    }
+    mapped_majors = set(configured_groups.values())
+    unconfigured_majors = [major for major in MAJORS if major not in mapped_majors]
+    return configured_groups, unconfigured_majors
+
+
 async def resolve_user_major_candidates_from_groups(
     user_id: int, bot
 ) -> tuple[list[str], str | None]:
-    """Return all verifiable Major candidates for a user registering in bot DM.
+    """Return verifiable Major candidates for a user registering in bot DM.
 
-    One candidate can be selected automatically. Multiple candidates are returned
-    so the registration conversation can ask the user to choose instead of failing
-    with the older ambiguous-membership error. The bot must be able to inspect all
-    configured Major groups to make a reliable single-vs-multiple decision.
+    Supports partial major onboarding: only configured major groups are queried
+    via `get_chat_member`. Fails closed when zero major groups are configured or
+    when a configured group check errors, so transient API failures never
+    misassign a user's major.
     """
     shared = get_shared_db()
     if shared is None:
@@ -149,29 +193,22 @@ async def resolve_user_major_candidates_from_groups(
         return [next(iter(role_majors))], None
 
     group_to_major = await _build_major_group_mapping(shared)
-    if not group_to_major:
+    configured_groups, unconfigured_majors = _split_configured_major_groups(group_to_major)
+
+    if not configured_groups:
         return [], (
             "⚠️ <b>Major Group များကို မသတ်မှတ်ရသေးပါ။</b>\n"
             "Admin က `.env` ထဲရှိ Major Group ID များနှင့် Group Major mapping ကို စစ်ဆေးပေးပါ။"
         )
 
-    mapped_majors = set(group_to_major.values())
-    missing_majors = [major for major in MAJORS if major not in mapped_majors]
-    if missing_majors:
-        missing_text = ", ".join(major.upper() for major in missing_majors)
-        return [], (
-            "⚠️ <b>Major Group mapping မပြည့်စုံသေးပါ။</b>\n\n"
-            f"Group ID မသတ်မှတ်ရသေးသော Major: <b>{missing_text}</b>\n"
-            "Major ၇ ခုလုံးကို အတည်ပြုနိုင်မှသာ မိမိ GP တစ်ခုတည်းဝင်ထားသလား၊ "
-            "GP အများအပြားဝင်ထားသလား ခွဲခြားနိုင်ပါမယ်။ Admin က `.env` / Group routing ကို စစ်ဆေးပေးပါ။"
-        )
+    _log_unconfigured_majors_throttled(unconfigured_majors)
 
     matched: set[str] = set()
     failed_group_checks: list[int] = []
     if bot is None:
-        failed_group_checks.extend(group_to_major)
+        failed_group_checks.extend(configured_groups)
     else:
-        for group_id, major in group_to_major.items():
+        for group_id, major in configured_groups.items():
             try:
                 member = await bot.get_chat_member(chat_id=group_id, user_id=user_id)
                 status = getattr(member, "status", None)
@@ -182,16 +219,16 @@ async def resolve_user_major_candidates_from_groups(
                     matched.add(major)
             except Exception as exc:
                 failed_group_checks.append(group_id)
-                logger.debug(
-                    "Could not verify registration membership user=%s group=%s: %s",
-                    user_id, group_id, exc,
+                logger.warning(
+                    "Could not verify registration membership user=%s group=%s major=%s: %s",
+                    user_id, group_id, major, exc,
                 )
 
-    # Never infer a single Major when any other configured group could not be checked.
+    # Never infer a single Major when any configured group could not be checked.
     if failed_group_checks:
         return [], (
             "⚠️ <b>Major Group membership စစ်ဆေးမှု မပြည့်စုံပါ။</b>\n\n"
-            "Bot ကို သက်ဆိုင်ရာ Major GP အားလုံးတွင် Admin အဖြစ် ထည့်ထားခြင်းရှိမရှိ၊ "
+            "Bot ကို ချိတ်ဆက်ထားသော Major GP များတွင် Admin အဖြစ် ထည့်ထားခြင်းရှိမရှိ၊ "
             "Group ID များမှန်မမှန်ကို Admin က စစ်ဆေးပေးရန် လိုအပ်ပါသည်။\n"
             "အချက်အလက် မသေချာသေးသောကြောင့် Registration ကို မဆက်လုပ်ထားပါ။"
         )
@@ -200,6 +237,14 @@ async def resolve_user_major_candidates_from_groups(
     # authoritative. Do not fall back to shared.group_members when the API
     # successfully reports no membership, because that cache may be stale.
     if not matched:
+        if unconfigured_majors:
+            return [], (
+                "⚠️ <b>သင်၏ Major ကို အတည်ပြု၍ မရသေးပါ။</b>\n\n"
+                "သင်သည် ချိတ်ဆက်ထားသော Major Telegram Group ထဲတွင် Member မဖြစ်သေးခြင်း (သို့မဟုတ်) "
+                "သင့် Major ၏ Telegram Group ကို Bot နှင့် မချိတ်ဆက်ရသေးခြင်း ဖြစ်နိုင်ပါသည်။\n\n"
+                "👉 သက်ဆိုင်ရာ Major Telegram Group တွင် Member ဝင်ပြီးမှ ပြန်စမ်းပါ၊ "
+                "သို့မဟုတ် သင့် Major Group ချိတ်ဆက်ပေးရန် Major EC / Admin ထံ ဆက်သွယ်ပါ။"
+            )
         return [], (
             "⚠️ <b>သင်၏ Major ကို အတည်ပြု၍ မရပါ။</b>\n\n"
             "သက်ဆိုင်ရာ Major Telegram Group တွင် Member ဖြစ်ရန်နှင့် "
@@ -326,6 +371,15 @@ async def ensure_multi_major_migration() -> None:
             logger.info("Verified multi-major indexes/schema for %s", database_label)
         except Exception:
             logger.exception("Multi-major schema check failed for %s", database_label)
+
+    shared = get_shared_db()
+    if shared is not None:
+        try:
+            group_to_major = await _build_major_group_mapping(shared)
+            _, unconfigured_majors = _split_configured_major_groups(group_to_major)
+            _log_unconfigured_majors_throttled(unconfigured_majors, force=True)
+        except Exception:
+            logger.debug("Could not inspect initial major group mapping status", exc_info=True)
 
 
 async def get_user_major(user_id: int) -> str | None:
